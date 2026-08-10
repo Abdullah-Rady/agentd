@@ -3,6 +3,7 @@ use agentd_core::{MemoryEntry, MemoryScope};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -19,6 +20,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 pub struct MemoryStore {
     entries: RwLock<Vec<MemoryEntry>>,
     vectors: RwLock<HashMap<String, Vec<f32>>>,
+    embedder: RwLock<Option<Arc<dyn EmbeddingBackend>>>,
 }
 
 impl Default for MemoryStore {
@@ -40,11 +42,24 @@ impl MemoryStore {
         Self {
             entries: RwLock::new(entries),
             vectors: RwLock::new(vectors),
+            embedder: RwLock::new(None),
         }
+    }
+
+    /// Register the backend used to embed entries on `store`. Callers can set
+    /// this once and let `store` embed + set the vector in a single call.
+    pub async fn set_embedder(&self, embedder: Arc<dyn EmbeddingBackend>) {
+        *self.embedder.write().await = Some(embedder);
     }
 
     pub async fn store(&self, entry: MemoryEntry) -> Result<String> {
         let id = entry.id.clone();
+        if let Some(embedder) = self.embedder.read().await.clone() {
+            let vecs = embedder.embed(std::slice::from_ref(&entry.content)).await?;
+            if let Some(v) = vecs.first() {
+                self.vectors.write().await.insert(id.clone(), v.clone());
+            }
+        }
         self.entries.write().await.push(entry);
         Ok(id)
     }

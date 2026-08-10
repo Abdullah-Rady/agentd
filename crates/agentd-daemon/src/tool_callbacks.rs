@@ -111,4 +111,25 @@ impl ToolCallbackRegistry {
     pub async fn conn_event_channel(&self, conn_id: u64) -> Option<mpsc::Sender<Event>> {
         self.conn_events.read().await.get(&conn_id).cloned()
     }
+    /// Send an event to one connection's channel, if it is still registered.
+    pub async fn route_event_to_conn(&self, conn_id: u64, ev: Event) -> Result<()> {
+        let tx = self
+            .conn_events
+            .read()
+            .await
+            .get(&conn_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("connection gone"))?;
+        tx.send(ev).await?;
+        Ok(())
+    }
+    /// Send an event to every registered connection. Used for events the
+    /// daemon cannot attribute to a single owner conn (e.g. memory injection
+    /// during a graph run).
+    pub async fn broadcast_event(&self, ev: Event) {
+        let conns = self.conn_events.read().await;
+        for tx in conns.values() {
+            let _ = tx.send(ev.clone()).await;
+        }
+    }
 }

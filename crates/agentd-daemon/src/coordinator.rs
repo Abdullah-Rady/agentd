@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentd_core::{GraphStatus, NodeState, Task, TaskGraph, ToolCall};
-use agentd_protocol::NodeStatus;
+use agentd_protocol::{Event, NodeStatus};
 use anyhow::{Result, anyhow};
 use tokio::sync::RwLock;
 
 use crate::agent::{Agent, BoxFuture};
+use crate::embedding::{EmbeddingBackend, MockEmbedding};
+use crate::memory::MemoryStore;
 use crate::provider::Provider;
 use crate::tool_callbacks::ToolCallbackRegistry;
 use crate::tools::ToolRegistry;
@@ -30,6 +32,12 @@ pub struct CoordInner {
     max_concurrency: usize,
     peak_in_flight: AtomicUsize,
     dir: PathBuf,
+    memory: Arc<MemoryStore>,
+    embedder: Arc<dyn EmbeddingBackend>,
+    /// memory_ids surfaced per `run_node` call. Test-support capture (the
+    /// coordinator cannot attribute events to a conn id, so the integration
+    /// test asserts through this instead of a wire event).
+    pub last_memory_events: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
 }
 
 impl Coordinator {
@@ -41,6 +49,56 @@ impl Coordinator {
         max_concurrency: usize,
         quota: usize,
         dir: PathBuf,
+    ) -> Self {
+        Self::new_inner(
+            provider,
+            tools,
+            callbacks,
+            registered_tools,
+            max_concurrency,
+            quota,
+            dir.clone(),
+            Arc::new(MemoryStore::load(&dir)),
+            Arc::new(MockEmbedding::new(384)),
+        )
+    }
+
+    /// Constructor with an explicit memory store + embedder. Owns its own
+    /// (empty) tool-callback registry and registered-tools map, so it is
+    /// suitable for standalone coordinator tests.
+    pub fn with_memory(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        max_concurrency: usize,
+        quota: usize,
+        dir: PathBuf,
+        memory: Arc<MemoryStore>,
+        embedder: Arc<dyn EmbeddingBackend>,
+    ) -> Self {
+        Self::new_inner(
+            provider,
+            tools,
+            Arc::new(ToolCallbackRegistry::new()),
+            Arc::new(RwLock::new(HashMap::new())),
+            max_concurrency,
+            quota,
+            dir,
+            memory,
+            embedder,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_inner(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        callbacks: Arc<ToolCallbackRegistry>,
+        registered_tools: Arc<RwLock<HashMap<String, u64>>>,
+        max_concurrency: usize,
+        quota: usize,
+        dir: PathBuf,
+        memory: Arc<MemoryStore>,
+        embedder: Arc<dyn EmbeddingBackend>,
     ) -> Self {
         let graphs = load_graphs(&dir);
         Self {
@@ -55,6 +113,9 @@ impl Coordinator {
                 max_concurrency,
                 peak_in_flight: AtomicUsize::new(0),
                 dir,
+                memory,
+                embedder,
+                last_memory_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         }
     }
@@ -217,7 +278,7 @@ impl Coordinator {
             let agent = Agent {
                 provider: Arc::clone(&self.inner.provider),
                 tools: Arc::clone(&self.inner.tools),
-                memory: Arc::new(crate::memory::MemoryStore::load(&PathBuf::new())),
+                memory: Arc::clone(&self.inner.memory),
                 project: session_id.clone(),
             };
             let this = self.clone();
@@ -234,7 +295,7 @@ impl Coordinator {
         agent: Agent,
         session_id: String,
     ) -> Result<()> {
-        let prompt = {
+        let task_prompt = {
             let graphs = self.inner.graphs.read().await;
             let g = graphs.get(&graph_id).ok_or_else(|| anyhow!("graph gone"))?;
             let task = g.task(&task_id).ok_or_else(|| anyhow!("task gone"))?;
@@ -251,6 +312,38 @@ impl Coordinator {
                 }
             }
             prompt
+        };
+
+        let hits = self
+            .inner
+            .memory
+            .query(&*self.inner.embedder, &session_id, &task_prompt, 5)
+            .await?;
+        let memory_ids: Vec<String> = hits.iter().map(|e| e.id.clone()).collect();
+        if !memory_ids.is_empty() {
+            self.inner
+                .last_memory_events
+                .lock()
+                .unwrap()
+                .push(memory_ids.clone());
+            self.inner
+                .callbacks
+                .broadcast_event(Event::MemoryInjected {
+                    session_id: session_id.clone(),
+                    memory_ids,
+                })
+                .await;
+        }
+        let prompt = {
+            let mut p = task_prompt;
+            if !hits.is_empty() {
+                let mut kb = String::from("Relevant knowledge:\n");
+                for (i, e) in hits.iter().enumerate() {
+                    kb.push_str(&format!("{}. {}\n", i + 1, e.content));
+                }
+                p = format!("{kb}\n{p}");
+            }
+            p
         };
 
         let callbacks = Arc::clone(&self.inner.callbacks);

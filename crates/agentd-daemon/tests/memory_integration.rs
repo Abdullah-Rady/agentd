@@ -1,0 +1,78 @@
+use agentd_core::{MemoryEntry, MemoryKind, MemoryScope, Task};
+use agentd_daemon::coordinator::Coordinator;
+use agentd_daemon::embedding::{EmbeddingBackend, MockEmbedding};
+use agentd_daemon::memory::MemoryStore;
+use agentd_daemon::provider::{MockProvider, ProviderOutcome};
+use agentd_daemon::tools::ToolRegistry;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[tokio::test]
+async fn memory_surfaces_into_task_prompt() {
+    let dir = std::env::temp_dir().join(format!("agentd-memi-{}", std::process::id()));
+    let store = Arc::new(MemoryStore::load(&dir));
+    let e = MemoryEntry::new(
+        "user prefers tabs over spaces".into(),
+        MemoryKind::Preference,
+        MemoryScope::Global,
+        vec![],
+    );
+    store.store(e.clone()).await.unwrap();
+    let embedder = Arc::new(MockEmbedding::new(16));
+    store
+        .set_vector(
+            &e.id,
+            embedder
+                .embed(std::slice::from_ref(&e.content))
+                .await
+                .unwrap()[0]
+                .clone(),
+        )
+        .await;
+
+    // Capture the prompt the provider receives.
+    let captured = Arc::new(std::sync::Mutex::new(String::new()));
+    let provider = Arc::new(MockProvider::with_hook(
+        vec![],
+        ProviderOutcome::Text("ok".into()),
+        {
+            let captured = Arc::clone(&captured);
+            move |req: &agentd_daemon::provider::ProviderRequest| {
+                *captured.lock().unwrap() = req
+                    .messages
+                    .iter()
+                    .map(|m| m.content.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        },
+    ));
+    let tools = Arc::new(ToolRegistry::new());
+    let coord = Coordinator::with_memory(
+        provider,
+        tools,
+        4,
+        2,
+        dir.clone(),
+        Arc::clone(&store),
+        embedder,
+    );
+    tokio::spawn({
+        let c = coord.clone();
+        async move {
+            let _ = c.run_loop().await;
+        }
+    });
+    coord
+        .submit("s1".into(), vec![Task::new("a", "prefs", vec![], 2)])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let text = captured.lock().unwrap().clone();
+    assert!(
+        text.contains("tabs over spaces"),
+        "memory should be injected: {text}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

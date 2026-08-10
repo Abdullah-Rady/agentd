@@ -2,7 +2,7 @@ use agentd_core::{Message, MessageRole, ToolCall, ToolDef};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct ProviderRequest {
@@ -28,6 +28,7 @@ pub trait Provider: Send + Sync {
 pub struct MockProvider {
     script: Mutex<VecDeque<ProviderOutcome>>,
     default: ProviderOutcome,
+    hook: Arc<dyn Fn(&ProviderRequest) + Send + Sync>,
 }
 
 impl MockProvider {
@@ -35,13 +36,28 @@ impl MockProvider {
         Self {
             script: Mutex::new(script.into()),
             default,
+            hook: Arc::new(|_| {}),
+        }
+    }
+    /// Same as `new`, but observes every request the provider receives.
+    /// `hook` is called before the script is consumed.
+    pub fn with_hook(
+        script: Vec<ProviderOutcome>,
+        default: ProviderOutcome,
+        hook: impl Fn(&ProviderRequest) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            script: Mutex::new(script.into()),
+            default,
+            hook: Arc::new(hook),
         }
     }
 }
 
 #[async_trait]
 impl Provider for MockProvider {
-    async fn complete(&self, _req: &ProviderRequest) -> Result<ProviderOutcome> {
+    async fn complete(&self, req: &ProviderRequest) -> Result<ProviderOutcome> {
+        (self.hook)(req);
         let mut q = self.script.lock().unwrap();
         match q.pop_front().unwrap_or_else(|| self.default.clone()) {
             ProviderOutcome::Error(msg) => Err(anyhow!("{msg}")),

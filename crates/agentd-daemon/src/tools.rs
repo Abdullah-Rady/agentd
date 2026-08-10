@@ -187,10 +187,14 @@ impl Tool for MemoryStoreTool {
 
 pub struct MemoryQueryTool {
     memory: Arc<MemoryStore>,
+    embedder: Arc<dyn crate::embedding::EmbeddingBackend>,
 }
 impl MemoryQueryTool {
-    pub fn new(memory: Arc<MemoryStore>) -> Self {
-        Self { memory }
+    pub fn new(
+        memory: Arc<MemoryStore>,
+        embedder: Arc<dyn crate::embedding::EmbeddingBackend>,
+    ) -> Self {
+        Self { memory, embedder }
     }
 }
 #[async_trait]
@@ -206,8 +210,10 @@ impl Tool for MemoryQueryTool {
         let query = input["query"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("query required"))?;
-        let embedder = crate::embedding::MockEmbedding::new(384);
-        let hits = self.memory.query(&embedder, &ctx.project, query, 5).await?;
+        let hits = self
+            .memory
+            .query(&*self.embedder, &ctx.project, query, 5)
+            .await?;
         let s = hits
             .iter()
             .map(|e| format!("[{}] {}", e.kind_short(), e.content))
