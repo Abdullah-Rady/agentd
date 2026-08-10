@@ -18,11 +18,14 @@ async fn run(data_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(agentd_daemon::paths::data_dir);
     std::fs::create_dir_all(&dir)?;
-    let _lock = agentd_daemon::paths::LockGuard::acquire(&dir.join("agentd.lock"))?;
+    let _lock = agentd_daemon::paths::LockGuard::acquire(&agentd_daemon::paths::lock_path(&dir))?;
     let cfg = std::sync::Arc::new(agentd_daemon::config::Config::load(&dir)?);
     let daemon = agentd_daemon::server::Daemon::bind("127.0.0.1:0", cfg, dir.clone()).await?;
     let addr = daemon.local_addr();
-    std::fs::write(dir.join("port"), addr.port().to_string())?;
+    std::fs::write(
+        agentd_daemon::paths::port_file_path(&dir),
+        addr.port().to_string(),
+    )?;
     eprintln!("agentd listening on {addr}, data dir {}", dir.display());
     daemon.run().await
 }

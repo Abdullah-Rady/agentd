@@ -16,14 +16,14 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn lock_path() -> PathBuf {
-    data_dir().join("agentd.lock")
+pub fn lock_path(dir: &Path) -> PathBuf {
+    dir.join("agentd.lock")
 }
-pub fn config_path() -> PathBuf {
-    data_dir().join("config.toml")
+pub fn config_path(dir: &Path) -> PathBuf {
+    dir.join("config.toml")
 }
-pub fn port_file_path() -> PathBuf {
-    data_dir().join("port")
+pub fn port_file_path(dir: &Path) -> PathBuf {
+    dir.join("port")
 }
 
 pub struct LockGuard {
