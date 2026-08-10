@@ -724,6 +724,8 @@ fn reblock_never_runnable(g: &mut TaskGraph) -> Vec<String> {
 /// nodes whose deps can never run are re-blocked; and if every node is now
 /// terminal the graph is Finished (otherwise it would be stuck forever — the
 /// live `check_finished` never fires for a graph that resumes all-terminal).
+/// A graph the user cancelled stays Cancelled — it is neither resurrected as
+/// Finished nor counted as done.
 fn normalize_loaded(g: &mut TaskGraph) {
     for n in g.nodes.iter_mut() {
         if n.state == NodeState::Running {
@@ -737,7 +739,7 @@ fn normalize_loaded(g: &mut TaskGraph) {
             NodeState::Done | NodeState::Failed | NodeState::Blocked | NodeState::Cancelled
         )
     });
-    if all_terminal && g.status != GraphStatus::Finished {
+    if all_terminal && g.status != GraphStatus::Finished && g.status != GraphStatus::Cancelled {
         g.status = GraphStatus::Finished;
     }
 }
@@ -770,6 +772,7 @@ fn load_graphs(dir: &Path) -> HashMap<String, TaskGraph> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::{MockProvider, ProviderOutcome};
     use agentd_core::Task;
 
     fn write_graph(dir: &Path, g: &TaskGraph) {
@@ -803,6 +806,56 @@ mod tests {
         let lg = loaded.get(&g.id).unwrap();
         assert_eq!(lg.status, GraphStatus::Finished);
         assert!(lg.nodes.iter().all(|n| n.state == NodeState::Done));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn load_keeps_cancelled_graph_cancelled_not_finished() {
+        let dir =
+            std::env::temp_dir().join(format!("agentd-load-cancelled-{}", std::process::id()));
+        let mut g = TaskGraph::new(
+            "s".into(),
+            vec![
+                Task::new("a", "A", vec![], 0),
+                Task::new("b", "B", vec!["a".into()], 0),
+            ],
+        )
+        .unwrap();
+        // A user-cancelled graph: `cancel()` marked every non-terminal node
+        // Cancelled and persisted status Cancelled.
+        for n in g.nodes.iter_mut() {
+            n.state = NodeState::Cancelled;
+        }
+        g.status = GraphStatus::Cancelled;
+        write_graph(&dir, &g);
+
+        // Reload through the real startup path (`load_graphs` runs inside
+        // `Coordinator::new_inner`), so normalization + stats are exercised.
+        let coordinator = Coordinator::new(
+            Arc::new(MockProvider::new(vec![], ProviderOutcome::Text("x".into()))),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ToolCallbackRegistry::new()),
+            Arc::new(RwLock::new(HashMap::new())),
+            1,
+            1,
+            dir.clone(),
+        );
+        let lg = coordinator
+            .debug_mut()
+            .graphs
+            .read()
+            .await
+            .get(&g.id)
+            .unwrap()
+            .clone();
+        // Must NOT be resurrected as Finished.
+        assert_eq!(lg.status, GraphStatus::Cancelled);
+        assert!(lg.nodes.iter().all(|n| n.state == NodeState::Cancelled));
+
+        // And stats must not count a cancelled graph as done (or running).
+        let (running, done) = coordinator.stats().await;
+        assert_eq!(running, 0);
+        assert_eq!(done, 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
