@@ -203,6 +203,42 @@ async fn handle_request(req: Request, state: &Arc<DaemonState>, conn_id: u64) ->
                 kind: ReplyKind::ToolCallResultAck { call_id },
             }
         }
+        RequestKind::SendMessage {
+            session_id,
+            worker_id,
+            text,
+        } => match state.coordinator.send_message(&worker_id, text).await {
+            Ok(()) => Reply {
+                id: req.id,
+                kind: ReplyKind::SendMessageAck { session_id },
+            },
+            Err(e) => err(req.id, agentd_protocol::ErrorCode::NotFound, e),
+        },
+        RequestKind::MemoryStore { entry, .. } => match state.memory.store(entry).await {
+            Ok(memory_id) => Reply {
+                id: req.id,
+                kind: ReplyKind::MemoryStored { memory_id },
+            },
+            Err(e) => err(req.id, agentd_protocol::ErrorCode::InvalidRequest, e),
+        },
+        RequestKind::MemoryQuery {
+            session_id,
+            text,
+            limit,
+        } => {
+            let project = session_project(state, &session_id).await;
+            match state
+                .memory
+                .query(&*state.embedder, &project, &text, limit)
+                .await
+            {
+                Ok(entries) => Reply {
+                    id: req.id,
+                    kind: ReplyKind::MemoryResults { entries },
+                },
+                Err(e) => err(req.id, agentd_protocol::ErrorCode::InvalidRequest, e),
+            }
+        }
         _ => err(
             req.id,
             agentd_protocol::ErrorCode::Unsupported,
@@ -218,6 +254,18 @@ fn err(id: u64, code: agentd_protocol::ErrorCode, e: anyhow::Error) -> Reply {
             code,
             message: e.to_string(),
         },
+    }
+}
+
+/// Resolve the project scope for a `MemoryQuery`. Uses the session's project
+/// when the session exists; otherwise falls back to the session_id itself,
+/// mirroring the coordinator, which seeds agent memory with `project =
+/// session_id`. So querying against an unknown/not-yet-created session still
+/// surfaces anything stored under that session id.
+async fn session_project(state: &DaemonState, session_id: &str) -> String {
+    match state.sessions.open(session_id).await {
+        Ok(meta) => meta.project,
+        Err(_) => session_id.to_string(),
     }
 }
 

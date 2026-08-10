@@ -34,6 +34,10 @@ pub struct CoordInner {
     dir: PathBuf,
     memory: Arc<MemoryStore>,
     embedder: Arc<dyn EmbeddingBackend>,
+    /// Active soft-interrupt channels keyed `"{graph_id}:{task_id}"`. Inserted
+    /// when a node starts running, removed when it completes. `SendMessage`
+    /// pushes into the matching channel.
+    interrupts: RwLock<HashMap<String, tokio::sync::mpsc::Sender<String>>>,
     /// memory_ids surfaced per `run_node` call. Test-support capture (the
     /// coordinator cannot attribute events to a conn id, so the integration
     /// test asserts through this instead of a wire event).
@@ -115,6 +119,7 @@ impl Coordinator {
                 dir,
                 memory,
                 embedder,
+                interrupts: RwLock::new(HashMap::new()),
                 last_memory_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         }
@@ -142,6 +147,25 @@ impl Coordinator {
     /// the same reason as `debug_mut`.
     pub async fn debug_in_flight(&self) -> HashMap<String, usize> {
         self.inner.in_flight.read().await.clone()
+    }
+
+    /// Push a soft-interrupt message to an active worker's agent loop. For v1
+    /// `worker_id` is the task id; channels are keyed `"{graph_id}:{task_id}"`
+    /// and `SendMessage` carries no graph id, so the matching channel is found
+    /// by key suffix. Errors if no worker with that id is currently running.
+    pub async fn send_message(&self, worker_id: &str, text: String) -> Result<()> {
+        let tx = {
+            let interrupts = self.inner.interrupts.read().await;
+            let suffix = format!(":{worker_id}");
+            interrupts
+                .iter()
+                .find(|(k, _)| k.ends_with(&suffix))
+                .map(|(_, tx)| tx.clone())
+        };
+        let tx = tx.ok_or_else(|| anyhow!("no active worker {worker_id}"))?;
+        tx.try_send(text)
+            .map_err(|e| anyhow!("worker {worker_id} interrupt queue full: {e}"))?;
+        Ok(())
     }
 
     pub async fn submit(&self, session_id: String, tasks: Vec<Task>) -> Result<String> {
@@ -352,9 +376,25 @@ impl Coordinator {
             resolve_app_tool(Arc::clone(&callbacks), Arc::clone(&registered_tools), call)
         };
 
+        let (interrupt_tx, interrupt_rx) = tokio::sync::mpsc::channel::<String>(16);
+        let interrupt_key = format!("{graph_id}:{task_id}");
+        self.inner
+            .interrupts
+            .write()
+            .await
+            .insert(interrupt_key.clone(), interrupt_tx);
+
         let result = agent
-            .run_turn("You are a task worker.".into(), prompt, &mut resolver)
+            .run_turn_interruptible(
+                session_id.clone(),
+                "You are a task worker.".into(),
+                prompt,
+                &mut resolver,
+                interrupt_rx,
+            )
             .await;
+
+        self.inner.interrupts.write().await.remove(&interrupt_key);
 
         {
             let mut graphs = self.inner.graphs.write().await;

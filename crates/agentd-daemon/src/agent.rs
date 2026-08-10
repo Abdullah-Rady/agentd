@@ -29,6 +29,24 @@ impl Agent {
         task_prompt: String,
         resolve_external: &mut (dyn FnMut(&ToolCall) -> BoxFuture<'static, Option<String>> + Send),
     ) -> Result<String> {
+        let (_tx, rx) = tokio::sync::mpsc::channel::<String>(8);
+        self.run_turn_interruptible(String::new(), system, task_prompt, resolve_external, rx)
+            .await
+    }
+
+    /// Like `run_turn`, but `session_id` feeds the tool context and incoming
+    /// `SendMessage` soft interrupts are folded in between provider calls.
+    /// Interrupts are drained non-blocking between provider calls and before a
+    /// final Text is returned; if any arrived, they are appended as User
+    /// messages and the provider is asked again.
+    pub async fn run_turn_interruptible(
+        &self,
+        session_id: String,
+        system: String,
+        task_prompt: String,
+        resolve_external: &mut (dyn FnMut(&ToolCall) -> BoxFuture<'static, Option<String>> + Send),
+        mut interrupts: tokio::sync::mpsc::Receiver<String>,
+    ) -> Result<String> {
         let mut messages = vec![
             Message::new(MessageRole::System, system),
             Message::new(MessageRole::User, task_prompt),
@@ -46,7 +64,12 @@ impl Agent {
                 tools: defs.clone(),
             };
             match self.provider.complete(&req).await? {
-                ProviderOutcome::Text(t) => return Ok(t),
+                ProviderOutcome::Text(t) => {
+                    if drain_interrupts(&mut interrupts, &mut messages).await {
+                        continue;
+                    }
+                    return Ok(t);
+                }
                 ProviderOutcome::Error(msg) => return Err(anyhow!("{msg}")),
                 ProviderOutcome::ToolCall(calls) => {
                     for call in calls {
@@ -54,7 +77,7 @@ impl Agent {
                             out
                         } else if let Some(tool) = self.tools.get(&call.name).await {
                             let ctx = ToolContext {
-                                session_id: String::new(),
+                                session_id: session_id.clone(),
                                 project: self.project.clone(),
                                 memory: Arc::clone(&self.memory),
                             };
@@ -70,8 +93,28 @@ impl Agent {
                             format!("[tool {} returned] {}", call.name, output),
                         ));
                     }
+                    drain_interrupts(&mut interrupts, &mut messages).await;
                 }
             }
         }
     }
+}
+
+/// Fold queued `SendMessage` soft interrupts into the turn as User messages.
+/// Returns true when at least one interrupt was consumed, so the caller can
+/// re-run the provider with the interrupt in context. Non-blocking: a turn
+/// never stalls on the interrupt channel.
+async fn drain_interrupts(
+    interrupts: &mut tokio::sync::mpsc::Receiver<String>,
+    messages: &mut Vec<Message>,
+) -> bool {
+    let mut received = false;
+    while let Ok(text) = interrupts.try_recv() {
+        received = true;
+        messages.push(Message::new(
+            MessageRole::User,
+            format!("[interrupt from user/app] {text}"),
+        ));
+    }
+    received
 }
