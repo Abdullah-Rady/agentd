@@ -121,6 +121,9 @@ impl ToolCallbackRegistry {
         self.conn_events.read().await.get(&conn_id).cloned()
     }
     /// Send an event to one connection's channel, if it is still registered.
+    /// Non-blocking: the conn event channel is best-effort telemetry, so a
+    /// backed-up conn must not stall whoever routes events to it. Events are
+    /// dropped when the channel is full or the conn has gone.
     pub async fn route_event_to_conn(&self, conn_id: u64, ev: Event) -> Result<()> {
         let tx = self
             .conn_events
@@ -129,7 +132,7 @@ impl ToolCallbackRegistry {
             .get(&conn_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("connection gone"))?;
-        tx.send(ev).await?;
+        let _ = tx.try_send(ev);
         Ok(())
     }
     /// Record that `graph_id` belongs to `conn_id`; the conn receives that
@@ -151,14 +154,16 @@ impl ToolCallbackRegistry {
     }
     /// Send an event to every registered connection. Used for events the
     /// daemon cannot attribute to a single owner conn (e.g. memory injection
-    /// during a graph run).
+    /// during a graph run). Non-blocking: same best-effort principle as
+    /// `route_event_to_conn` — a slow conn drops the event instead of stalling
+    /// the sender.
     pub async fn broadcast_event(&self, ev: Event) {
         let txs: Vec<mpsc::Sender<Event>> = {
             let conns = self.conn_events.read().await;
             conns.values().cloned().collect()
         };
         for tx in txs {
-            let _ = tx.send(ev.clone()).await;
+            let _ = tx.try_send(ev.clone());
         }
     }
 }

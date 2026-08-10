@@ -348,9 +348,9 @@ impl Coordinator {
             }
             scheduled.push((gid.clone(), g.session_id.clone(), tid));
         }
-        // Release the graph write lock before emitting/sending events: an
-        // awaited `tx.send` on a backed-up conn channel must not stall the
-        // scheduler.
+        // Release the graph write lock before emitting events, and rely on the
+        // event sink being non-blocking (`try_send`, drop-on-full) so a slow
+        // conn can never stall the scheduler.
         drop(graphs);
         if scheduled.is_empty() {
             return;
