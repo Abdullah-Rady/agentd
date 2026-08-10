@@ -1,5 +1,6 @@
 pub mod config;
 pub mod embedding;
+pub mod memory;
 pub mod paths;
 pub mod persistence;
 pub mod provider;
