@@ -573,47 +573,22 @@ impl Coordinator {
         graphs: &mut HashMap<String, TaskGraph>,
         graph_id: &str,
     ) -> Vec<NodeDelta> {
-        let mut deltas = Vec::new();
         let Some(g) = graphs.get_mut(graph_id) else {
-            return deltas;
+            return Vec::new();
         };
-        loop {
-            let newly_blocked: Vec<String> = g
-                .nodes
-                .iter()
-                .filter(|n| matches!(n.state, NodeState::Queued | NodeState::Ready))
-                .filter(|n| {
-                    let deps = g.deps_of(&n.task_id);
-                    !deps.is_empty()
-                        && deps.iter().any(|d| {
-                            g.node(d)
-                                .map(|dn| {
-                                    matches!(
-                                        dn.state,
-                                        NodeState::Failed
-                                            | NodeState::Blocked
-                                            | NodeState::Cancelled
-                                    )
-                                })
-                                .unwrap_or(false)
-                        })
-                })
-                .map(|n| n.task_id.clone())
-                .collect();
-            if newly_blocked.is_empty() {
-                return deltas;
-            }
-            for tid in newly_blocked {
-                if let Some(n) = g.node_mut(&tid) {
-                    deltas.push(NodeDelta {
-                        task_id: tid.clone(),
-                        from: n.state,
-                        to: NodeState::Blocked,
-                    });
-                    n.state = NodeState::Blocked;
-                }
-            }
-        }
+        let before: HashMap<String, NodeState> = g
+            .nodes
+            .iter()
+            .map(|n| (n.task_id.clone(), n.state))
+            .collect();
+        reblock_never_runnable(g)
+            .into_iter()
+            .map(|tid| NodeDelta {
+                task_id: tid.clone(),
+                from: before[&tid],
+                to: NodeState::Blocked,
+            })
+            .collect()
     }
 
     async fn check_finished(&self, graph_id: &str) {
@@ -703,9 +678,72 @@ fn resolve_app_tool(
     })
 }
 
-/// Load every persisted graph from `<dir>/graphs/*.json`. A node that was
-/// `Running` when the process died is reset to `Queued` so the scheduler can
-/// re-run it on restart.
+/// Transitive blocking for a single graph: any node whose deps include a node
+/// that can never run (Failed/Blocked/Cancelled) is itself Blocked, repeated
+/// to closure so descendants of blocked nodes are blocked too. Shared between
+/// the live scheduler (`Coordinator::propagate_blocked`) and graph loading, so
+/// a persisted graph reloads into the same shape it had in memory. Returns the
+/// task ids blocked, in the order they were blocked.
+fn reblock_never_runnable(g: &mut TaskGraph) -> Vec<String> {
+    let mut blocked = Vec::new();
+    loop {
+        let newly_blocked: Vec<String> = g
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.state, NodeState::Queued | NodeState::Ready))
+            .filter(|n| {
+                let deps = g.deps_of(&n.task_id);
+                !deps.is_empty()
+                    && deps.iter().any(|d| {
+                        g.node(d)
+                            .map(|dn| {
+                                matches!(
+                                    dn.state,
+                                    NodeState::Failed | NodeState::Blocked | NodeState::Cancelled
+                                )
+                            })
+                            .unwrap_or(false)
+                    })
+            })
+            .map(|n| n.task_id.clone())
+            .collect();
+        if newly_blocked.is_empty() {
+            return blocked;
+        }
+        for tid in newly_blocked {
+            if let Some(n) = g.node_mut(&tid) {
+                n.state = NodeState::Blocked;
+            }
+            blocked.push(tid);
+        }
+    }
+}
+
+/// Terminal-state normalization applied after load: a node that was `Running`
+/// when the process died is reset to `Queued` so the scheduler can re-run it;
+/// nodes whose deps can never run are re-blocked; and if every node is now
+/// terminal the graph is Finished (otherwise it would be stuck forever — the
+/// live `check_finished` never fires for a graph that resumes all-terminal).
+fn normalize_loaded(g: &mut TaskGraph) {
+    for n in g.nodes.iter_mut() {
+        if n.state == NodeState::Running {
+            n.state = NodeState::Queued;
+        }
+    }
+    reblock_never_runnable(g);
+    let all_terminal = g.nodes.iter().all(|n| {
+        matches!(
+            n.state,
+            NodeState::Done | NodeState::Failed | NodeState::Blocked | NodeState::Cancelled
+        )
+    });
+    if all_terminal && g.status != GraphStatus::Finished {
+        g.status = GraphStatus::Finished;
+    }
+}
+
+/// Load every persisted graph from `<dir>/graphs/*.json`, applying
+/// `normalize_loaded` to each.
 fn load_graphs(dir: &Path) -> HashMap<String, TaskGraph> {
     let mut loaded = HashMap::new();
     let entries = match std::fs::read_dir(dir.join("graphs")) {
@@ -723,12 +761,101 @@ fn load_graphs(dir: &Path) -> HashMap<String, TaskGraph> {
         let Ok(mut g) = serde_json::from_str::<TaskGraph>(&s) else {
             continue;
         };
-        for n in g.nodes.iter_mut() {
-            if n.state == NodeState::Running {
-                n.state = NodeState::Queued;
-            }
-        }
+        normalize_loaded(&mut g);
         loaded.insert(g.id.clone(), g);
     }
     loaded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentd_core::Task;
+
+    fn write_graph(dir: &Path, g: &TaskGraph) {
+        std::fs::create_dir_all(dir.join("graphs")).unwrap();
+        let path = dir.join("graphs").join(format!("{}.json", g.id));
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(g).unwrap()).unwrap();
+        std::fs::rename(tmp, path).unwrap();
+    }
+
+    #[test]
+    fn load_normalizes_all_terminal_pending_graph_to_finished() {
+        let dir = std::env::temp_dir().join(format!("agentd-load-finished-{}", std::process::id()));
+        let mut g = TaskGraph::new(
+            "s".into(),
+            vec![
+                Task::new("a", "A", vec![], 0),
+                Task::new("b", "B", vec!["a".into()], 0),
+            ],
+        )
+        .unwrap();
+        for n in g.nodes.iter_mut() {
+            n.state = NodeState::Done;
+        }
+        // Stuck state: every node terminal, but the graph never flipped to
+        // Finished (crash before `check_finished` persisted the transition).
+        g.status = GraphStatus::Pending;
+        write_graph(&dir, &g);
+
+        let loaded = load_graphs(&dir);
+        let lg = loaded.get(&g.id).unwrap();
+        assert_eq!(lg.status, GraphStatus::Finished);
+        assert!(lg.nodes.iter().all(|n| n.state == NodeState::Done));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_reblocks_nodes_whose_dep_failed() {
+        let dir = std::env::temp_dir().join(format!("agentd-load-reblock-{}", std::process::id()));
+        let mut g = TaskGraph::new(
+            "s".into(),
+            vec![
+                Task::new("a", "A", vec![], 0),
+                Task::new("b", "B", vec!["a".into()], 0),
+                Task::new("c", "C", vec!["b".into()], 0),
+            ],
+        )
+        .unwrap();
+        g.node_mut("a").unwrap().state = NodeState::Failed;
+        g.node_mut("b").unwrap().state = NodeState::Ready;
+        g.node_mut("c").unwrap().state = NodeState::Running;
+        g.status = GraphStatus::Running;
+        write_graph(&dir, &g);
+
+        let loaded = load_graphs(&dir);
+        let lg = loaded.get(&g.id).unwrap();
+        // a stays Failed; b (dep a failed) is Blocked; c (dep b blocked) is
+        // Blocked too — its Running state was reset and it can never run.
+        assert_eq!(lg.node("a").unwrap().state, NodeState::Failed);
+        assert_eq!(lg.node("b").unwrap().state, NodeState::Blocked);
+        assert_eq!(lg.node("c").unwrap().state, NodeState::Blocked);
+        // Every node terminal => graph resolves to Finished on reload.
+        assert_eq!(lg.status, GraphStatus::Finished);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_resets_running_node_to_queued_and_keeps_graph_running() {
+        let dir = std::env::temp_dir().join(format!("agentd-load-running-{}", std::process::id()));
+        let mut g = TaskGraph::new(
+            "s".into(),
+            vec![
+                Task::new("a", "A", vec![], 0),
+                Task::new("b", "B", vec!["a".into()], 0),
+            ],
+        )
+        .unwrap();
+        g.node_mut("a").unwrap().state = NodeState::Done;
+        g.node_mut("b").unwrap().state = NodeState::Running;
+        g.status = GraphStatus::Running;
+        write_graph(&dir, &g);
+
+        let loaded = load_graphs(&dir);
+        let lg = loaded.get(&g.id).unwrap();
+        assert_eq!(lg.node("b").unwrap().state, NodeState::Queued);
+        assert_eq!(lg.status, GraphStatus::Running);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

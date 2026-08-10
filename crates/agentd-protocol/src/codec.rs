@@ -168,6 +168,7 @@ pub enum ReplyKind {
     Stats {
         running_graphs: usize,
         done_graphs: usize,
+        peak_in_flight: usize,
     },
     ShutdownAck,
     Err {

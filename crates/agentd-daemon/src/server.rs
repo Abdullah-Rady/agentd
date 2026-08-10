@@ -253,11 +253,13 @@ async fn handle_request(req: Request, state: &Arc<DaemonState>, conn_id: u64) ->
         }
         RequestKind::Stats => {
             let (running_graphs, done_graphs) = state.coordinator.stats().await;
+            let peak_in_flight = state.coordinator.peak_in_flight();
             Reply {
                 id: req.id,
                 kind: ReplyKind::Stats {
                     running_graphs,
                     done_graphs,
+                    peak_in_flight,
                 },
             }
         }

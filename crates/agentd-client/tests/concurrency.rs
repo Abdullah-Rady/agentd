@@ -14,8 +14,9 @@ use agentd_protocol::{ReplyKind, RequestKind};
 fn three_sessions_run_graphs_parallel_without_starvation() {
     let dir = std::env::temp_dir().join(format!("agentd-conc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let max_concurrency = 6;
     let cfg = Config {
-        max_concurrency: 6,
+        max_concurrency,
         per_session_quota: 2,
         ..Config::default()
     };
@@ -72,15 +73,28 @@ fn three_sessions_run_graphs_parallel_without_starvation() {
         if let ReplyKind::Stats {
             running_graphs,
             done_graphs,
+            peak_in_flight,
         } = clients[0].request(RequestKind::Stats).unwrap()
             && running_graphs == 0
             && done_graphs == 9
+            && peak_in_flight == 6
         {
             all_finished = true;
             break;
         }
     }
     assert!(all_finished, "9 graphs should finish; no starvation");
+    let peak = if let ReplyKind::Stats { peak_in_flight, .. } =
+        clients[0].request(RequestKind::Stats).unwrap()
+    {
+        peak_in_flight
+    } else {
+        0
+    };
+    assert_eq!(
+        peak, max_concurrency,
+        "scheduler must have run {max_concurrency} nodes concurrently, not serialized"
+    );
     rt.shutdown_background();
     std::fs::remove_dir_all(&dir).ok();
 }
