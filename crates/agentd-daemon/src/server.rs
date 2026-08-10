@@ -51,10 +51,13 @@ async fn handle_conn(stream: TcpStream, state: Arc<DaemonState>, conn_id: u64) -
     let (event_tx, mut event_rx) = mpsc::channel::<Event>(64);
     state.callbacks.register_conn(conn_id, event_tx).await;
 
+    // Capture the loop result so cleanup below runs unconditionally — even
+    // when a read or write fails (RST/abrupt kill). Using `?` here would skip
+    // deregister_conn + registered_tools.retain and leak the conn's state.
     let result: Result<()> = loop {
         tokio::select! {
-            line = lines.next_line() => match line? {
-                Some(line) => {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -68,30 +71,53 @@ async fn handle_conn(stream: TcpStream, state: Arc<DaemonState>, conn_id: u64) -
                                     message: e.to_string(),
                                 },
                             };
-                            writer.write_all(encode_reply(&reply)?.as_bytes()).await?;
-                            continue;
+                            match encode_reply(&reply) {
+                                Ok(encoded) => match writer.write_all(encoded.as_bytes()).await {
+                                    Ok(()) => continue,
+                                    Err(e) => break Err(e.into()),
+                                },
+                                Err(e) => break Err(e.into()),
+                            }
                         }
                     };
                     let reply = handle_request(request, &state, conn_id).await;
-                    writer.write_all(encode_reply(&reply)?.as_bytes()).await?;
+                    match encode_reply(&reply) {
+                        Ok(encoded) => match writer.write_all(encoded.as_bytes()).await {
+                            Ok(()) => {}
+                            Err(e) => break Err(e.into()),
+                        },
+                        Err(e) => break Err(e.into()),
+                    }
                 }
-                None => break Ok(()),
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e.into()),
             },
             ev = event_rx.recv() => match ev {
                 Some(ev) => {
-                    writer.write_all(encode_event(&ev)?.as_bytes()).await?;
+                    match encode_event(&ev) {
+                        Ok(encoded) => match writer.write_all(encoded.as_bytes()).await {
+                            Ok(()) => {}
+                            Err(e) => break Err(e.into()),
+                        },
+                        Err(e) => break Err(e.into()),
+                    }
                 }
                 None => break Ok(()),
             },
         }
     };
 
-    state.callbacks.deregister_conn(conn_id).await;
-    {
-        let mut regs = state.registered_tools.write().await;
-        regs.retain(|_, owner| *owner != conn_id);
-    }
+    cleanup_conn(&state, conn_id).await;
     result
+}
+
+/// Unregister a connection's event channel, resolve/drop all pending tool-call
+/// oneshots it owns, and remove every tool name it registered. Runs on every
+/// disconnect path (graceful EOF or I/O error) — see `handle_conn`.
+async fn cleanup_conn(state: &Arc<DaemonState>, conn_id: u64) {
+    state.callbacks.deregister_conn(conn_id).await;
+    let mut regs = state.registered_tools.write().await;
+    regs.retain(|_, owner| *owner != conn_id);
 }
 
 async fn handle_request(req: Request, state: &Arc<DaemonState>, conn_id: u64) -> Reply {
@@ -192,5 +218,48 @@ fn err(id: u64, code: agentd_protocol::ErrorCode, e: anyhow::Error) -> Reply {
             code,
             message: e.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentd_protocol::Event;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn cleanup_conn_releases_all_conn_state() {
+        let dir = std::env::temp_dir().join(format!("agentd-cleanup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(
+            crate::state::DaemonState::new(Arc::new(Config::default()), dir.clone()).await,
+        );
+
+        let conn_id = 1;
+        let (event_tx, _event_rx) = mpsc::channel::<Event>(16);
+        state.callbacks.register_conn(conn_id, event_tx).await;
+        state
+            .registered_tools
+            .write()
+            .await
+            .insert("app_tool".into(), conn_id);
+        let (otx, orx) = tokio::sync::oneshot::channel();
+        state.callbacks.insert_pending(conn_id, 99, otx).await;
+
+        cleanup_conn(&state, conn_id).await;
+
+        assert!(
+            state.callbacks.conn_event_channel(conn_id).await.is_none(),
+            "conn event channel must be unregistered"
+        );
+        assert!(
+            !state.registered_tools.read().await.contains_key("app_tool"),
+            "conn's registered tool must be removed"
+        );
+        assert!(
+            orx.await.is_err(),
+            "cleanup must resolve the conn's pending oneshots"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

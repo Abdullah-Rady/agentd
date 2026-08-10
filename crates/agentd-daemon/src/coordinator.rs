@@ -77,6 +77,12 @@ impl Coordinator {
         &self.inner
     }
 
+    /// Test-support snapshot of per-session in-flight node counts. Public for
+    /// the same reason as `debug_mut`.
+    pub async fn debug_in_flight(&self) -> HashMap<String, usize> {
+        self.inner.in_flight.read().await.clone()
+    }
+
     pub async fn submit(&self, session_id: String, tasks: Vec<Task>) -> Result<String> {
         let graph = TaskGraph::new(session_id.clone(), tasks)?;
         let id = graph.id.clone();
@@ -398,17 +404,22 @@ fn resolve_app_tool(
         let owner = owner?;
         let call_id = callbacks.next_call_id();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        callbacks.insert_pending(call_id, tx).await;
+        callbacks.insert_pending(owner, call_id, tx).await;
         if callbacks
             .request_tool(owner, call_id, name, input)
             .await
             .is_err()
         {
+            callbacks.remove_pending(call_id).await;
             return Some("tool owner disconnected".into());
         }
-        match rx.await {
-            Ok(out) => Some(out),
-            Err(_) => Some("tool call dropped".into()),
+        // Belt and braces on top of deregister_conn cleanup: if the owner conn
+        // dies without the registry noticing, or the app never replies, this
+        // bounds the worst-case hang.
+        match tokio::time::timeout(Duration::from_secs(120), rx).await {
+            Ok(Ok(out)) => Some(out),
+            Ok(Err(_)) => Some("tool call dropped".into()),
+            Err(_) => Some("tool call timed out".into()),
         }
     })
 }

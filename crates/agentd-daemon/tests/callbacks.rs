@@ -45,7 +45,7 @@ async fn callback_roundtrip() {
     reg.register_conn(1, tx).await;
 
     let (otx, orx) = oneshot::channel();
-    reg.insert_pending(42, otx).await;
+    reg.insert_pending(1, 42, otx).await;
     reg.request_tool(1, 42, "my_tool".into(), serde_json::json!({"k":"v"}))
         .await
         .unwrap();
@@ -65,6 +65,35 @@ async fn callback_roundtrip() {
     }
     assert!(reg.complete(42, "result text".into()).await);
     assert_eq!(orx.await.unwrap(), "result text");
+}
+
+/// A conn that drops mid-call must resolve its pending oneshot so the awaiting
+/// agent does not hang forever. Regression test for the review finding
+/// "Agent hangs forever when app disconnects mid-tool-call".
+#[tokio::test]
+async fn deregister_conn_resolves_pending_oneshot() {
+    let reg = ToolCallbackRegistry::new();
+    let (tx, _rx) = mpsc::channel::<Event>(16);
+    reg.register_conn(7, tx).await;
+
+    let (otx, orx) = oneshot::channel();
+    reg.insert_pending(7, 100, otx).await;
+    assert!(
+        reg.request_tool(7, 100, "t".into(), serde_json::json!({}))
+            .await
+            .is_ok()
+    );
+
+    reg.deregister_conn(7).await;
+
+    assert!(
+        orx.await.is_err(),
+        "dropped conn must resolve the awaiting oneshot"
+    );
+    assert!(
+        reg.conn_event_channel(7).await.is_none(),
+        "conn must be deregistered"
+    );
 }
 
 #[tokio::test]
@@ -141,6 +170,83 @@ async fn coordinator_agent_calls_app_registered_tool() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(finished, "graph must finish with the app tool result");
+    loop_handle.abort();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// End-to-end hang regression: the app dies (conn dropped) after receiving the
+/// ToolCallRequest but before replying. The awaiting node must reach a terminal
+/// state instead of running forever, and the in_flight slot/quota must release.
+#[tokio::test]
+async fn node_fails_not_hangs_when_app_conn_drops_mid_call() {
+    let callbacks = Arc::new(ToolCallbackRegistry::new());
+    let registered_tools: Arc<RwLock<HashMap<String, u64>>> = Arc::new(RwLock::new(HashMap::new()));
+    registered_tools.write().await.insert("app_tool".into(), 1);
+    let (tx, mut rx) = mpsc::channel::<Event>(16);
+    callbacks.register_conn(1, tx).await;
+
+    let provider = Arc::new(ToolThenEcho);
+    let tools = Arc::new(ToolRegistry::new());
+    let dir = std::env::temp_dir().join(format!("agentd-cb-drop-{}", std::process::id()));
+    let coord = Coordinator::new(
+        provider,
+        tools,
+        Arc::clone(&callbacks),
+        Arc::clone(&registered_tools),
+        4,
+        2,
+        dir.clone(),
+    );
+    let gid = coord
+        .submit("s1".into(), vec![Task::new("t1", "do it", vec![], 2)])
+        .await
+        .unwrap();
+
+    let loop_handle = tokio::spawn({
+        let c = coord.clone();
+        async move {
+            let _ = c.run_loop().await;
+        }
+    });
+
+    let ev = rx.recv().await.unwrap();
+    let _call_id = match ev {
+        Event::ToolCallRequest { call_id, .. } => call_id,
+        _ => panic!("expected ToolCallRequest"),
+    };
+
+    // App dies without replying: drop the conn. The pending oneshot for
+    // call_id must resolve so the awaiting node completes (fails) instead of
+    // hanging, and in_flight must drop back to 0.
+    callbacks.deregister_conn(1).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut terminal = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some((status, nodes)) = coord.snapshot(&gid).await {
+            let all_terminal = nodes.iter().all(|n| {
+                matches!(
+                    n.state,
+                    NodeState::Done | NodeState::Failed | NodeState::Blocked | NodeState::Cancelled
+                )
+            });
+            if all_terminal {
+                terminal = true;
+                assert_eq!(status, GraphStatus::Finished);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        terminal,
+        "graph must reach a terminal state after the app conn drops mid-tool-call (no hang)"
+    );
+    assert_eq!(
+        coord.debug_in_flight().await.get("s1").copied(),
+        Some(0),
+        "in_flight slot must be released"
+    );
     loop_handle.abort();
     std::fs::remove_dir_all(&dir).ok();
 }
