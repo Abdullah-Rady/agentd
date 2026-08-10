@@ -1,0 +1,324 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentd_core::{GraphStatus, NodeState, Task, TaskGraph};
+use agentd_protocol::NodeStatus;
+use anyhow::{Result, anyhow};
+use tokio::sync::RwLock;
+
+use crate::agent::Agent;
+use crate::provider::Provider;
+use crate::tools::ToolRegistry;
+
+#[derive(Clone)]
+pub struct Coordinator {
+    inner: Arc<CoordInner>,
+}
+
+struct CoordInner {
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    graphs: RwLock<HashMap<String, TaskGraph>>,
+    in_flight: RwLock<HashMap<String, usize>>, // session_id -> active nodes
+    quota: usize,
+    max_concurrency: usize,
+    dir: PathBuf,
+}
+
+impl Coordinator {
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        max_concurrency: usize,
+        quota: usize,
+        dir: PathBuf,
+    ) -> Self {
+        Self {
+            inner: Arc::new(CoordInner {
+                provider,
+                tools,
+                graphs: RwLock::new(HashMap::new()),
+                in_flight: RwLock::new(HashMap::new()),
+                quota,
+                max_concurrency,
+                dir,
+            }),
+        }
+    }
+
+    pub async fn submit(&self, session_id: String, tasks: Vec<Task>) -> Result<String> {
+        let graph = TaskGraph::new(session_id.clone(), tasks)?;
+        let id = graph.id.clone();
+        self.inner.graphs.write().await.insert(id.clone(), graph);
+        self.persist_graph(&id).await;
+        Ok(id)
+    }
+
+    pub async fn snapshot(&self, graph_id: &str) -> Option<(GraphStatus, Vec<NodeStatus>)> {
+        let graphs = self.inner.graphs.read().await;
+        let g = graphs.get(graph_id)?;
+        let nodes = g
+            .nodes
+            .iter()
+            .map(|n| NodeStatus {
+                task_id: n.task_id.clone(),
+                state: n.state,
+                report: n.report.clone(),
+                failure_reason: n.failure_reason.clone(),
+            })
+            .collect();
+        Some((g.status, nodes))
+    }
+
+    pub async fn cancel(&self, graph_id: &str) -> Result<()> {
+        let mut graphs = self.inner.graphs.write().await;
+        let g = graphs
+            .get_mut(graph_id)
+            .ok_or_else(|| anyhow!("graph not found"))?;
+        if g.status == GraphStatus::Finished {
+            return Ok(());
+        }
+        for n in g.nodes.iter_mut() {
+            if matches!(
+                n.state,
+                NodeState::Queued | NodeState::Ready | NodeState::Running
+            ) {
+                n.state = NodeState::Cancelled;
+            }
+        }
+        g.status = GraphStatus::Cancelled;
+        Ok(())
+    }
+
+    pub async fn finished_graphs(&self) -> Vec<(String, Vec<NodeStatus>)> {
+        let graphs = self.inner.graphs.read().await;
+        graphs
+            .iter()
+            .filter(|(_, g)| g.status == GraphStatus::Finished)
+            .map(|(id, g)| {
+                (
+                    id.clone(),
+                    g.nodes
+                        .iter()
+                        .map(|n| NodeStatus {
+                            task_id: n.task_id.clone(),
+                            state: n.state,
+                            report: n.report.clone(),
+                            failure_reason: n.failure_reason.clone(),
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    pub async fn run_loop(&self) -> Result<()> {
+        loop {
+            self.tick().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn tick(&self) {
+        let (in_flight_total, sessions_in_flight) = {
+            let in_flight = self.inner.in_flight.read().await;
+            let total: usize = in_flight.values().sum();
+            (total, in_flight.clone())
+        };
+        let free = self.inner.max_concurrency.saturating_sub(in_flight_total);
+        if free == 0 {
+            return;
+        }
+
+        let mut graphs = self.inner.graphs.write().await;
+        // collect runnable nodes
+        let mut scheduled: Vec<(String, String, String)> = Vec::new(); // (graph_id, session_id, task_id)
+        for (gid, g) in graphs.iter_mut() {
+            if g.status != GraphStatus::Running && g.status != GraphStatus::Pending {
+                continue;
+            }
+            let session_used = sessions_in_flight.get(&g.session_id).copied().unwrap_or(0);
+            if session_used >= self.inner.quota {
+                continue;
+            }
+            let candidate: Option<String> = g
+                .nodes
+                .iter()
+                .filter(|n| n.state == NodeState::Queued)
+                .find(|n| {
+                    g.deps_of(&n.task_id).iter().all(|d| {
+                        g.node(d)
+                            .map(|dn| dn.state == NodeState::Done)
+                            .unwrap_or(false)
+                    })
+                })
+                .map(|n| n.task_id.clone());
+            if let Some(tid) = candidate {
+                if let Some(n) = g.node_mut(&tid) {
+                    n.state = NodeState::Ready;
+                }
+                scheduled.push((gid.clone(), g.session_id.clone(), tid));
+            }
+        }
+        if scheduled.is_empty() {
+            return;
+        }
+
+        for (gid, session_id, task_id) in scheduled {
+            *self
+                .inner
+                .in_flight
+                .write()
+                .await
+                .entry(session_id.clone())
+                .or_insert(0) += 1;
+            let graph_id = gid.clone();
+            let task_id2 = task_id.clone();
+            let agent = Agent {
+                provider: Arc::clone(&self.inner.provider),
+                tools: Arc::clone(&self.inner.tools),
+                memory: Arc::new(crate::memory::MemoryStore::load(&PathBuf::new())),
+                project: session_id.clone(),
+            };
+            let this = self.clone();
+            let handle = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                let _ = handle.block_on(this.run_node(graph_id, task_id2, agent, session_id));
+            });
+        }
+    }
+
+    async fn run_node(
+        &self,
+        graph_id: String,
+        task_id: String,
+        agent: Agent,
+        session_id: String,
+    ) -> Result<()> {
+        let prompt = {
+            let graphs = self.inner.graphs.read().await;
+            let g = graphs.get(&graph_id).ok_or_else(|| anyhow!("graph gone"))?;
+            let task = g.tasks.get(&task_id).ok_or_else(|| anyhow!("task gone"))?;
+            let parents: Vec<String> = g
+                .deps_of(&task_id)
+                .iter()
+                .filter_map(|d| g.node(d).and_then(|n| n.report.clone()))
+                .collect();
+            let mut prompt = task.prompt.clone();
+            if !parents.is_empty() {
+                prompt.push_str("\n\nParent results:\n");
+                for (i, p) in parents.iter().enumerate() {
+                    prompt.push_str(&format!("{}. {}\n", i + 1, p));
+                }
+            }
+            prompt
+        };
+
+        let result = agent
+            .run_turn("You are a task worker.".into(), prompt, &mut |_call| None)
+            .await;
+
+        {
+            let mut graphs = self.inner.graphs.write().await;
+            *self
+                .inner
+                .in_flight
+                .write()
+                .await
+                .entry(session_id.clone())
+                .or_insert(1) -= 1;
+            let mut became_failed = false;
+            if let Some(g) = graphs.get_mut(&graph_id) {
+                let max_retries = g.tasks.get(&task_id).map(|t| t.max_retries).unwrap_or(0);
+                if let Some(node) = g.node_mut(&task_id) {
+                    match result {
+                        Ok(report) => {
+                            node.state = NodeState::Done;
+                            node.report = Some(report);
+                        }
+                        Err(e) => {
+                            if node.retries < max_retries {
+                                node.retries += 1;
+                                node.state = NodeState::Queued;
+                            } else {
+                                node.state = NodeState::Failed;
+                                node.failure_reason = Some(e.to_string());
+                                became_failed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if became_failed {
+                self.block_dependents(&mut graphs, &graph_id, &task_id);
+            }
+        }
+        self.check_finished(&graph_id).await;
+        Ok(())
+    }
+
+    fn block_dependents(
+        &self,
+        graphs: &mut HashMap<String, TaskGraph>,
+        graph_id: &str,
+        failed_task: &str,
+    ) {
+        let affected: Vec<String> = graphs
+            .get(graph_id)
+            .map(|g| {
+                g.nodes
+                    .iter()
+                    .filter(|n| g.deps_of(&n.task_id).contains(&failed_task.to_string()))
+                    .map(|n| n.task_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tid in affected {
+            if let Some(g) = graphs.get_mut(graph_id)
+                && let Some(n) = g.node_mut(&tid)
+                && (n.state == NodeState::Queued || n.state == NodeState::Ready)
+            {
+                n.state = NodeState::Blocked;
+            }
+        }
+    }
+
+    async fn check_finished(&self, graph_id: &str) {
+        let mut graphs = self.inner.graphs.write().await;
+        if let Some(g) = graphs.get_mut(graph_id) {
+            if g.status == GraphStatus::Cancelled {
+                return;
+            }
+            let all_terminal = g.nodes.iter().all(|n| {
+                matches!(
+                    n.state,
+                    NodeState::Done | NodeState::Failed | NodeState::Blocked | NodeState::Cancelled
+                )
+            });
+            if all_terminal {
+                g.status = GraphStatus::Finished;
+            }
+        }
+    }
+
+    async fn persist_graph(&self, graph_id: &str) {
+        let graphs = self.inner.graphs.read().await;
+        if let Some(g) = graphs.get(graph_id) {
+            let path = self
+                .inner
+                .dir
+                .join("graphs")
+                .join(format!("{graph_id}.json"));
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).ok();
+            }
+            let tmp = path.with_extension("json.tmp");
+            if let Ok(s) = serde_json::to_string_pretty(g) {
+                let _ = std::fs::write(&tmp, s);
+                let _ = std::fs::rename(tmp, path);
+            }
+        }
+    }
+}

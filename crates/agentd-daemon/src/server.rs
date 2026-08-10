@@ -97,6 +97,39 @@ async fn handle_request(req: Request, state: &Arc<DaemonState>) -> Reply {
                 anyhow::anyhow!("session not found"),
             ),
         },
+        RequestKind::SubmitTaskGraph { session_id, tasks } => {
+            match state.coordinator.submit(session_id, tasks).await {
+                Ok(graph_id) => Reply {
+                    id: req.id,
+                    kind: ReplyKind::GraphAccepted { graph_id },
+                },
+                Err(e) => err(req.id, agentd_protocol::ErrorCode::InvalidGraph, e),
+            }
+        }
+        RequestKind::GraphStatus { graph_id } => {
+            match state.coordinator.snapshot(&graph_id).await {
+                Some((status, nodes)) => Reply {
+                    id: req.id,
+                    kind: ReplyKind::GraphStatus {
+                        graph_id,
+                        status,
+                        nodes,
+                    },
+                },
+                None => err(
+                    req.id,
+                    agentd_protocol::ErrorCode::NotFound,
+                    anyhow::anyhow!("graph not found"),
+                ),
+            }
+        }
+        RequestKind::CancelGraph { graph_id } => match state.coordinator.cancel(&graph_id).await {
+            Ok(()) => Reply {
+                id: req.id,
+                kind: ReplyKind::CancelAck { graph_id },
+            },
+            Err(e) => err(req.id, agentd_protocol::ErrorCode::NotFound, e),
+        },
         _ => err(
             req.id,
             agentd_protocol::ErrorCode::Unsupported,

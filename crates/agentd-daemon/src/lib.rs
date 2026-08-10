@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod config;
+pub mod coordinator;
 pub mod embedding;
 pub mod memory;
 pub mod paths;
