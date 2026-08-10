@@ -75,8 +75,7 @@ pub struct TaskGraph {
     pub session_id: String,
     pub nodes: Vec<Node>,
     pub status: GraphStatus,
-    #[serde(skip)]
-    pub tasks: HashMap<String, Task>,
+    pub tasks: Vec<Task>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -91,7 +90,6 @@ impl TaskGraph {
     pub fn new(session_id: String, tasks: Vec<Task>) -> Result<Self, GraphValidationError> {
         validate_graph(&tasks)?;
         let nodes = tasks.iter().map(|t| Node::new(t.id.clone())).collect();
-        let tasks = tasks.into_iter().map(|t| (t.id.clone(), t)).collect();
         Ok(Self {
             id: format!("g-{}", chrono::Utc::now().timestamp_millis()),
             session_id,
@@ -109,9 +107,12 @@ impl TaskGraph {
         self.nodes.iter_mut().find(|n| n.task_id == task_id)
     }
 
+    pub fn task(&self, task_id: &str) -> Option<&Task> {
+        self.tasks.iter().find(|t| t.id == task_id)
+    }
+
     pub fn deps_of(&self, task_id: &str) -> Vec<String> {
-        self.tasks
-            .get(task_id)
+        self.task(task_id)
             .map(|t| t.depends_on.clone())
             .unwrap_or_default()
     }

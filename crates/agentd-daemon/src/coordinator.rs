@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -18,10 +18,10 @@ pub struct Coordinator {
     inner: Arc<CoordInner>,
 }
 
-struct CoordInner {
+pub struct CoordInner {
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
-    graphs: RwLock<HashMap<String, TaskGraph>>,
+    pub graphs: RwLock<HashMap<String, TaskGraph>>,
     in_flight: RwLock<HashMap<String, usize>>, // session_id -> active nodes
     quota: usize,
     max_concurrency: usize,
@@ -37,11 +37,12 @@ impl Coordinator {
         quota: usize,
         dir: PathBuf,
     ) -> Self {
+        let graphs = load_graphs(&dir);
         Self {
             inner: Arc::new(CoordInner {
                 provider,
                 tools,
-                graphs: RwLock::new(HashMap::new()),
+                graphs: RwLock::new(graphs),
                 in_flight: RwLock::new(HashMap::new()),
                 quota,
                 max_concurrency,
@@ -54,6 +55,19 @@ impl Coordinator {
     /// Highest simultaneous node count ever scheduled across all sessions.
     pub fn peak_in_flight(&self) -> usize {
         self.inner.peak_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Force a graph to disk immediately. Used by tests to simulate a crash
+    /// mid-run; `run_loop` also persists on every transition.
+    pub async fn persist_now(&self, graph_id: &str) {
+        self.persist_graph(graph_id).await;
+    }
+
+    /// Test-support access to inner state (crash simulation in integration
+    /// tests). Public because integration tests link the crate without
+    /// `cfg(test)`.
+    pub fn debug_mut(&self) -> &CoordInner {
+        &self.inner
     }
 
     pub async fn submit(&self, session_id: String, tasks: Vec<Task>) -> Result<String> {
@@ -81,22 +95,25 @@ impl Coordinator {
     }
 
     pub async fn cancel(&self, graph_id: &str) -> Result<()> {
-        let mut graphs = self.inner.graphs.write().await;
-        let g = graphs
-            .get_mut(graph_id)
-            .ok_or_else(|| anyhow!("graph not found"))?;
-        if g.status == GraphStatus::Finished {
-            return Ok(());
-        }
-        for n in g.nodes.iter_mut() {
-            if matches!(
-                n.state,
-                NodeState::Queued | NodeState::Ready | NodeState::Running
-            ) {
-                n.state = NodeState::Cancelled;
+        {
+            let mut graphs = self.inner.graphs.write().await;
+            let g = graphs
+                .get_mut(graph_id)
+                .ok_or_else(|| anyhow!("graph not found"))?;
+            if g.status == GraphStatus::Finished {
+                return Ok(());
             }
+            for n in g.nodes.iter_mut() {
+                if matches!(
+                    n.state,
+                    NodeState::Queued | NodeState::Ready | NodeState::Running
+                ) {
+                    n.state = NodeState::Cancelled;
+                }
+            }
+            g.status = GraphStatus::Cancelled;
         }
-        g.status = GraphStatus::Cancelled;
+        self.persist_graph(graph_id).await;
         Ok(())
     }
 
@@ -208,7 +225,7 @@ impl Coordinator {
         let prompt = {
             let graphs = self.inner.graphs.read().await;
             let g = graphs.get(&graph_id).ok_or_else(|| anyhow!("graph gone"))?;
-            let task = g.tasks.get(&task_id).ok_or_else(|| anyhow!("task gone"))?;
+            let task = g.task(&task_id).ok_or_else(|| anyhow!("task gone"))?;
             let parents: Vec<String> = g
                 .deps_of(&task_id)
                 .iter()
@@ -239,7 +256,7 @@ impl Coordinator {
                 .or_insert(1) -= 1;
             let mut became_failed = false;
             if let Some(g) = graphs.get_mut(&graph_id) {
-                let max_retries = g.tasks.get(&task_id).map(|t| t.max_retries).unwrap_or(0);
+                let max_retries = g.task(&task_id).map(|t| t.max_retries).unwrap_or(0);
                 if let Some(node) = g.node_mut(&task_id) {
                     match result {
                         Ok(report) => {
@@ -264,6 +281,7 @@ impl Coordinator {
             }
         }
         self.check_finished(&graph_id).await;
+        self.persist_graph(&graph_id).await;
         Ok(())
     }
 
@@ -347,4 +365,34 @@ impl Coordinator {
             }
         }
     }
+}
+
+/// Load every persisted graph from `<dir>/graphs/*.json`. A node that was
+/// `Running` when the process died is reset to `Queued` so the scheduler can
+/// re-run it on restart.
+fn load_graphs(dir: &Path) -> HashMap<String, TaskGraph> {
+    let mut loaded = HashMap::new();
+    let entries = match std::fs::read_dir(dir.join("graphs")) {
+        Ok(entries) => entries,
+        Err(_) => return loaded,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(s) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut g) = serde_json::from_str::<TaskGraph>(&s) else {
+            continue;
+        };
+        for n in g.nodes.iter_mut() {
+            if n.state == NodeState::Running {
+                n.state = NodeState::Queued;
+            }
+        }
+        loaded.insert(g.id.clone(), g);
+    }
+    loaded
 }

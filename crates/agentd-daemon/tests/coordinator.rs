@@ -1,10 +1,19 @@
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentd_core::{NodeState, Task};
 use agentd_daemon::coordinator::Coordinator;
 use agentd_daemon::provider::{MockProvider, ProviderOutcome};
 use agentd_daemon::tools::ToolRegistry;
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_dir() -> PathBuf {
+    let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("agentd-coord-{}-{n}", std::process::id()))
+}
 
 #[tokio::test]
 async fn dag_completes_in_topological_order() {
@@ -13,7 +22,8 @@ async fn dag_completes_in_topological_order() {
         ProviderOutcome::Text("ok".into()),
     ));
     let tools = Arc::new(ToolRegistry::new());
-    let coord = Coordinator::new(provider, tools, 4, 2, std::path::PathBuf::new());
+    let dir = temp_dir();
+    let coord = Coordinator::new(provider, tools, 4, 2, dir.clone());
     coord
         .submit(
             "s1".into(),
@@ -44,6 +54,7 @@ async fn dag_completes_in_topological_order() {
         "all nodes done: {nodes:?}"
     );
     loop_handle.abort();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
@@ -53,7 +64,8 @@ async fn failed_parent_blocks_descendants_transitively() {
         ProviderOutcome::Text("ok".into()),
     ));
     let tools = Arc::new(ToolRegistry::new());
-    let coord = Coordinator::new(provider, tools, 4, 2, std::path::PathBuf::new());
+    let dir = temp_dir();
+    let coord = Coordinator::new(provider, tools, 4, 2, dir.clone());
     coord
         .submit(
             "s1".into(),
@@ -98,6 +110,7 @@ async fn failed_parent_blocks_descendants_transitively() {
     let a = nodes.iter().find(|n| n.task_id == "a").unwrap();
     assert_eq!(a.failure_reason.as_deref(), Some("boom"));
     loop_handle.abort();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
@@ -116,7 +129,8 @@ async fn mixed_success_and_failure_deps_block_descendant() {
         ProviderOutcome::Text("ok".into()),
     ));
     let tools = Arc::new(ToolRegistry::new());
-    let coord = Coordinator::new(provider, tools, 4, 2, std::path::PathBuf::new());
+    let dir = temp_dir();
+    let coord = Coordinator::new(provider, tools, 4, 2, dir.clone());
     coord
         .submit(
             "s1".into(),
@@ -165,6 +179,7 @@ async fn mixed_success_and_failure_deps_block_descendant() {
         "mixed Failed+Done deps must block: {nodes:?}"
     );
     loop_handle.abort();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
@@ -174,7 +189,8 @@ async fn concurrency_limits_hold_across_many_graphs() {
         ProviderOutcome::Text("ok".into()),
     ));
     let tools = Arc::new(ToolRegistry::new());
-    let coord = Coordinator::new(provider, tools, 2, 2, std::path::PathBuf::new());
+    let dir = temp_dir();
+    let coord = Coordinator::new(provider, tools, 2, 2, dir.clone());
     for s in ["s1", "s2"] {
         for gi in 0..3 {
             coord
@@ -208,4 +224,5 @@ async fn concurrency_limits_hold_across_many_graphs() {
         "all six graphs must finish"
     );
     loop_handle.abort();
+    std::fs::remove_dir_all(&dir).ok();
 }
