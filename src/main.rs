@@ -2,9 +2,28 @@ use clap::Parser;
 
 #[derive(Parser)]
 #[command(name = "agentd", version)]
-struct Cli {}
+struct Cli {
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
+}
 
-fn main() {
-    let _cli = Cli::parse();
-    println!("agentd v{}", env!("CARGO_PKG_VERSION"));
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(run(cli.data_dir.as_deref()))
+}
+
+async fn run(data_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let dir = data_dir
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(agentd_daemon::paths::data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let daemon = agentd_daemon::server::Daemon::bind("127.0.0.1:0").await?;
+    let addr = daemon.local_addr();
+    std::fs::write(
+        agentd_daemon::paths::port_file_path(),
+        addr.port().to_string(),
+    )?;
+    eprintln!("agentd listening on {addr}, data dir {}", dir.display());
+    daemon.run().await
 }

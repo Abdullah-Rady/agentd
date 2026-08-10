@@ -16,3 +16,4 @@ tokio.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
 futures.workspace = true
+toml = "0.8"

@@ -32,4 +32,6 @@ license.workspace = true
 
 [dependencies]
 agentd-daemon = { path = "crates/agentd-daemon" }
+anyhow.workspace = true
 clap.workspace = true
+tokio.workspace = true
