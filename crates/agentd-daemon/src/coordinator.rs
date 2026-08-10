@@ -267,9 +267,12 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Transitive blocking: any node whose dependencies are all terminal
-    /// (Failed/Blocked/Cancelled) can never run, so mark it Blocked, and
-    /// repeat to closure so descendants of blocked nodes are blocked too.
+    /// Transitive blocking: any node with at least one dependency that can
+    /// never run (Failed/Blocked/Cancelled) can never run either, so mark it
+    /// Blocked — regardless of whether its other deps are terminal yet. A
+    /// mixed dep set like [Done, Failed] means the node can never run, even
+    /// though it is not eligible to be scheduled. Repeat to closure so
+    /// descendants of blocked nodes are blocked too.
     fn propagate_blocked(&self, graphs: &mut HashMap<String, TaskGraph>, graph_id: &str) {
         let Some(g) = graphs.get_mut(graph_id) else {
             return;
@@ -282,7 +285,7 @@ impl Coordinator {
                 .filter(|n| {
                     let deps = g.deps_of(&n.task_id);
                     !deps.is_empty()
-                        && deps.iter().all(|d| {
+                        && deps.iter().any(|d| {
                             g.node(d)
                                 .map(|dn| {
                                     matches!(
