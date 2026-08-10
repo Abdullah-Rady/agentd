@@ -2,7 +2,7 @@ use crate::embedding::EmbeddingBackend;
 use agentd_core::{MemoryEntry, MemoryScope};
 use anyhow::Result;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -21,6 +21,9 @@ pub struct MemoryStore {
     entries: RwLock<Vec<MemoryEntry>>,
     vectors: RwLock<HashMap<String, Vec<f32>>>,
     embedder: RwLock<Option<Arc<dyn EmbeddingBackend>>>,
+    /// Directory `store` persists to on every write. Empty means in-memory only
+    /// (used by tests that never expect disk durability).
+    dir: PathBuf,
 }
 
 impl Default for MemoryStore {
@@ -43,6 +46,7 @@ impl MemoryStore {
             entries: RwLock::new(entries),
             vectors: RwLock::new(vectors),
             embedder: RwLock::new(None),
+            dir: dir.to_path_buf(),
         }
     }
 
@@ -61,6 +65,11 @@ impl MemoryStore {
             }
         }
         self.entries.write().await.push(entry);
+        // Durable memory: crash-safe via tmp+rename, so a daemon restart (or
+        // the daemon dying mid-run) never loses a stored fact.
+        if !self.dir.as_os_str().is_empty() {
+            self.persist(&self.dir).await?;
+        }
         Ok(id)
     }
 

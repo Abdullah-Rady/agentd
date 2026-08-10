@@ -86,6 +86,7 @@ pub enum RequestKind {
         text: String,
         limit: usize,
     },
+    Stats,
     Shutdown,
     #[serde(other)]
     Unknown,
@@ -163,6 +164,10 @@ pub enum ReplyKind {
     },
     MemoryResults {
         entries: Vec<MemoryEntry>,
+    },
+    Stats {
+        running_graphs: usize,
+        done_graphs: usize,
     },
     ShutdownAck,
     Err {

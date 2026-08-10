@@ -251,6 +251,16 @@ async fn handle_request(req: Request, state: &Arc<DaemonState>, conn_id: u64) ->
                 Err(e) => err(req.id, agentd_protocol::ErrorCode::InvalidRequest, e),
             }
         }
+        RequestKind::Stats => {
+            let (running_graphs, done_graphs) = state.coordinator.stats().await;
+            Reply {
+                id: req.id,
+                kind: ReplyKind::Stats {
+                    running_graphs,
+                    done_graphs,
+                },
+            }
+        }
         _ => err(
             req.id,
             agentd_protocol::ErrorCode::Unsupported,

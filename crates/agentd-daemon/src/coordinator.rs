@@ -153,6 +153,22 @@ impl Coordinator {
         self.inner.peak_in_flight.load(Ordering::SeqCst)
     }
 
+    /// Global daemon-level graph counters: (graphs still in flight, graphs
+    /// finished). Cancelled graphs count toward neither.
+    pub async fn stats(&self) -> (usize, usize) {
+        let graphs = self.inner.graphs.read().await;
+        let mut running = 0;
+        let mut done = 0;
+        for g in graphs.values() {
+            match g.status {
+                GraphStatus::Pending | GraphStatus::Running => running += 1,
+                GraphStatus::Finished => done += 1,
+                GraphStatus::Cancelled => {}
+            }
+        }
+        (running, done)
+    }
+
     /// Force a graph to disk immediately. Used by tests to simulate a crash
     /// mid-run; `run_loop` also persists on every transition.
     pub async fn persist_now(&self, graph_id: &str) {
