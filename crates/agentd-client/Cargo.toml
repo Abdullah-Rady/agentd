@@ -10,3 +10,7 @@ agentd-protocol = { path = "../agentd-protocol" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+agentd-daemon = { path = "../agentd-daemon" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

@@ -1,1 +1,3 @@
-//! Blocking client crate for apps driving an agentd daemon.
+//! Blocking client for apps driving an agentd daemon.
+pub mod client;
+pub use client::AgentdClient;

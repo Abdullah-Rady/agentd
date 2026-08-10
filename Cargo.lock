@@ -17,10 +17,12 @@ name = "agentd-client"
 version = "0.1.0"
 dependencies = [
  "agentd-core",
+ "agentd-daemon",
  "agentd-protocol",
  "anyhow",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
