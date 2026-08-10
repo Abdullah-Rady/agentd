@@ -18,6 +18,7 @@ async fn run(data_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(agentd_daemon::paths::data_dir);
     std::fs::create_dir_all(&dir)?;
+    let _lock = agentd_daemon::paths::LockGuard::acquire(&dir.join("agentd.lock"))?;
     let daemon = agentd_daemon::server::Daemon::bind("127.0.0.1:0").await?;
     let addr = daemon.local_addr();
     std::fs::write(
