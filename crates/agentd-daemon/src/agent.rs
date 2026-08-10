@@ -7,6 +7,8 @@ use crate::memory::MemoryStore;
 use crate::provider::{Provider, ProviderOutcome, ProviderRequest};
 use crate::tools::{ToolContext, ToolRegistry};
 
+pub type BoxFuture<'a, T> = futures::future::BoxFuture<'a, T>;
+
 pub struct Agent {
     pub provider: Arc<dyn Provider>,
     pub tools: Arc<ToolRegistry>,
@@ -16,12 +18,16 @@ pub struct Agent {
 
 impl Agent {
     /// Run one full agent turn: provider → tools → provider … until Text.
-    /// `resolve_external` handles app-registered tools (returns tool output text).
+    /// `resolve_external` handles app-registered tools (returns tool output text
+    /// via an async resolver so the whole turn future stays `Send`). The
+    /// resolver must return a `'static` future — eliding to `'_` would make the
+    /// trait object higher-ranked (`for<'a> FnMut(&'a ToolCall) -> BoxFuture<'a>`),
+    /// which closures returning `BoxFuture`s cannot satisfy.
     pub async fn run_turn(
         &self,
         system: String,
         task_prompt: String,
-        resolve_external: &mut dyn FnMut(&ToolCall) -> Option<String>,
+        resolve_external: &mut (dyn FnMut(&ToolCall) -> BoxFuture<'static, Option<String>> + Send),
     ) -> Result<String> {
         let mut messages = vec![
             Message::new(MessageRole::System, system),
@@ -42,26 +48,28 @@ impl Agent {
             match self.provider.complete(&req).await? {
                 ProviderOutcome::Text(t) => return Ok(t),
                 ProviderOutcome::Error(msg) => return Err(anyhow!("{msg}")),
-                ProviderOutcome::ToolCall(call) => {
-                    let output = if let Some(out) = resolve_external(&call) {
-                        out
-                    } else if let Some(tool) = self.tools.get(&call.name).await {
-                        let ctx = ToolContext {
-                            session_id: String::new(),
-                            project: self.project.clone(),
-                            memory: Arc::clone(&self.memory),
+                ProviderOutcome::ToolCall(calls) => {
+                    for call in calls {
+                        let output = if let Some(out) = resolve_external(&call).await {
+                            out
+                        } else if let Some(tool) = self.tools.get(&call.name).await {
+                            let ctx = ToolContext {
+                                session_id: String::new(),
+                                project: self.project.clone(),
+                                memory: Arc::clone(&self.memory),
+                            };
+                            match tool.execute(call.input.clone(), &ctx).await {
+                                Ok(out) => out,
+                                Err(e) => format!("tool error: {e}"),
+                            }
+                        } else {
+                            format!("unknown tool: {}", call.name)
                         };
-                        match tool.execute(call.input.clone(), &ctx).await {
-                            Ok(out) => out,
-                            Err(e) => format!("tool error: {e}"),
-                        }
-                    } else {
-                        format!("unknown tool: {}", call.name)
-                    };
-                    messages.push(Message::new(
-                        MessageRole::User,
-                        format!("[tool {} returned] {}", call.name, output),
-                    ));
+                        messages.push(Message::new(
+                            MessageRole::User,
+                            format!("[tool {} returned] {}", call.name, output),
+                        ));
+                    }
                 }
             }
         }

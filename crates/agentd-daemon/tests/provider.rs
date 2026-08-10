@@ -4,11 +4,11 @@ use agentd_daemon::provider::{MockProvider, Provider, ProviderOutcome, ProviderR
 #[tokio::test]
 async fn mock_provider_plays_script() {
     let p = MockProvider::new(
-        vec![ProviderOutcome::ToolCall(ToolCall {
+        vec![ProviderOutcome::ToolCall(vec![ToolCall {
             id: 1,
             name: "read_file".into(),
             input: serde_json::json!({"path":"a"}),
-        })],
+        }])],
         ProviderOutcome::Text("final answer".into()),
     );
     let req = ProviderRequest {

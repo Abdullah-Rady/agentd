@@ -1,6 +1,7 @@
 use agentd_core::{NodeState, Task};
 use agentd_daemon::coordinator::Coordinator;
 use agentd_daemon::provider::{MockProvider, Provider, ProviderOutcome};
+use agentd_daemon::tool_callbacks::ToolCallbackRegistry;
 use agentd_daemon::tools::ToolRegistry;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,15 @@ async fn reloaded_graph_resumes_queued_work() {
         ProviderOutcome::Text("ok".into()),
     ));
     let tools = Arc::new(ToolRegistry::new());
-    let coord1 = Coordinator::new(Arc::clone(&provider), Arc::clone(&tools), 4, 2, dir.clone());
+    let coord1 = Coordinator::new(
+        Arc::clone(&provider),
+        Arc::clone(&tools),
+        Arc::new(ToolCallbackRegistry::new()),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        4,
+        2,
+        dir.clone(),
+    );
     let gid = coord1
         .submit(
             "s1".into(),
@@ -36,7 +45,15 @@ async fn reloaded_graph_resumes_queued_work() {
     coord1.persist_now(&gid).await;
 
     drop(coord1);
-    let coord2 = Coordinator::new(provider, tools, 4, 2, dir.clone());
+    let coord2 = Coordinator::new(
+        provider,
+        tools,
+        Arc::new(ToolCallbackRegistry::new()),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        4,
+        2,
+        dir.clone(),
+    );
     tokio::spawn({
         let c = coord2.clone();
         async move {

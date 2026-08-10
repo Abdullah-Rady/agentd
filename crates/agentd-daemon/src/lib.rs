@@ -13,5 +13,6 @@ pub mod tools;
 
 #[cfg(test)]
 pub mod testutil;
+pub mod tool_callbacks;
 
 pub use server::Daemon;

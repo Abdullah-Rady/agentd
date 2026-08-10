@@ -6,6 +6,7 @@ use std::time::Duration;
 use agentd_core::{NodeState, Task};
 use agentd_daemon::coordinator::Coordinator;
 use agentd_daemon::provider::{MockProvider, ProviderOutcome};
+use agentd_daemon::tool_callbacks::ToolCallbackRegistry;
 use agentd_daemon::tools::ToolRegistry;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -23,7 +24,15 @@ async fn dag_completes_in_topological_order() {
     ));
     let tools = Arc::new(ToolRegistry::new());
     let dir = temp_dir();
-    let coord = Coordinator::new(provider, tools, 4, 2, dir.clone());
+    let coord = Coordinator::new(
+        provider,
+        tools,
+        Arc::new(ToolCallbackRegistry::new()),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        4,
+        2,
+        dir.clone(),
+    );
     coord
         .submit(
             "s1".into(),
@@ -65,7 +74,15 @@ async fn failed_parent_blocks_descendants_transitively() {
     ));
     let tools = Arc::new(ToolRegistry::new());
     let dir = temp_dir();
-    let coord = Coordinator::new(provider, tools, 4, 2, dir.clone());
+    let coord = Coordinator::new(
+        provider,
+        tools,
+        Arc::new(ToolCallbackRegistry::new()),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        4,
+        2,
+        dir.clone(),
+    );
     coord
         .submit(
             "s1".into(),
@@ -130,7 +147,15 @@ async fn mixed_success_and_failure_deps_block_descendant() {
     ));
     let tools = Arc::new(ToolRegistry::new());
     let dir = temp_dir();
-    let coord = Coordinator::new(provider, tools, 4, 2, dir.clone());
+    let coord = Coordinator::new(
+        provider,
+        tools,
+        Arc::new(ToolCallbackRegistry::new()),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        4,
+        2,
+        dir.clone(),
+    );
     coord
         .submit(
             "s1".into(),
@@ -190,7 +215,15 @@ async fn concurrency_limits_hold_across_many_graphs() {
     ));
     let tools = Arc::new(ToolRegistry::new());
     let dir = temp_dir();
-    let coord = Coordinator::new(provider, tools, 2, 2, dir.clone());
+    let coord = Coordinator::new(
+        provider,
+        tools,
+        Arc::new(ToolCallbackRegistry::new()),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        2,
+        2,
+        dir.clone(),
+    );
     for s in ["s1", "s2"] {
         for gi in 0..3 {
             coord

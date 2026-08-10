@@ -9,11 +9,11 @@ use std::sync::Arc;
 async fn agent_runs_provider_until_text() {
     let provider = Arc::new(MockProvider::new(
         vec![
-            ProviderOutcome::ToolCall(ToolCall {
+            ProviderOutcome::ToolCall(vec![ToolCall {
                 id: 1,
                 name: "read_file".into(),
                 input: serde_json::json!({"path":"x"}),
-            }),
+            }]),
             ProviderOutcome::Text("done reading".into()),
         ],
         ProviderOutcome::Text("default".into()),
@@ -32,7 +32,7 @@ async fn agent_runs_provider_until_text() {
     let final_text = agent
         .run_turn("system".into(), "task".into(), &mut |call: &ToolCall| {
             tool_results.push(call.name.clone());
-            Some("file contents".into())
+            Box::pin(futures::future::ready(Some("file contents".into())))
         })
         .await
         .unwrap();

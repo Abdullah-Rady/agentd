@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agentd_core::{GraphStatus, NodeState, Task, TaskGraph};
+use agentd_core::{GraphStatus, NodeState, Task, TaskGraph, ToolCall};
 use agentd_protocol::NodeStatus;
 use anyhow::{Result, anyhow};
 use tokio::sync::RwLock;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, BoxFuture};
 use crate::provider::Provider;
+use crate::tool_callbacks::ToolCallbackRegistry;
 use crate::tools::ToolRegistry;
 
 #[derive(Clone)]
@@ -21,6 +22,8 @@ pub struct Coordinator {
 pub struct CoordInner {
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
+    callbacks: Arc<ToolCallbackRegistry>,
+    registered_tools: Arc<RwLock<HashMap<String, u64>>>, // tool name -> owner conn id
     pub graphs: RwLock<HashMap<String, TaskGraph>>,
     in_flight: RwLock<HashMap<String, usize>>, // session_id -> active nodes
     quota: usize,
@@ -33,6 +36,8 @@ impl Coordinator {
     pub fn new(
         provider: Arc<dyn Provider>,
         tools: Arc<ToolRegistry>,
+        callbacks: Arc<ToolCallbackRegistry>,
+        registered_tools: Arc<RwLock<HashMap<String, u64>>>,
         max_concurrency: usize,
         quota: usize,
         dir: PathBuf,
@@ -42,6 +47,8 @@ impl Coordinator {
             inner: Arc::new(CoordInner {
                 provider,
                 tools,
+                callbacks,
+                registered_tools,
                 graphs: RwLock::new(graphs),
                 in_flight: RwLock::new(HashMap::new()),
                 quota,
@@ -208,9 +215,8 @@ impl Coordinator {
                 project: session_id.clone(),
             };
             let this = self.clone();
-            let handle = tokio::runtime::Handle::current();
-            std::thread::spawn(move || {
-                let _ = handle.block_on(this.run_node(graph_id, task_id2, agent, session_id));
+            tokio::spawn(async move {
+                let _ = this.run_node(graph_id, task_id2, agent, session_id).await;
             });
         }
     }
@@ -241,8 +247,14 @@ impl Coordinator {
             prompt
         };
 
+        let callbacks = Arc::clone(&self.inner.callbacks);
+        let registered_tools = Arc::clone(&self.inner.registered_tools);
+        let mut resolver = |call: &ToolCall| {
+            resolve_app_tool(Arc::clone(&callbacks), Arc::clone(&registered_tools), call)
+        };
+
         let result = agent
-            .run_turn("You are a task worker.".into(), prompt, &mut |_call| None)
+            .run_turn("You are a task worker.".into(), prompt, &mut resolver)
             .await;
 
         {
@@ -365,6 +377,40 @@ impl Coordinator {
             }
         }
     }
+}
+
+/// Resolve an app-registered tool: look up the owning connection for `call`,
+/// register a pending oneshot under a fresh call id, send the app an
+/// `Event::ToolCallRequest`, then await the `ToolCallResult` roundtrip.
+/// Returns a `'static` future (all captured data is owned).
+fn resolve_app_tool(
+    callbacks: Arc<ToolCallbackRegistry>,
+    registered_tools: Arc<RwLock<HashMap<String, u64>>>,
+    call: &ToolCall,
+) -> BoxFuture<'static, Option<String>> {
+    let name = call.name.clone();
+    let input = call.input.clone();
+    Box::pin(async move {
+        let owner = {
+            let regs = registered_tools.read().await;
+            regs.get(&name).copied()
+        };
+        let owner = owner?;
+        let call_id = callbacks.next_call_id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        callbacks.insert_pending(call_id, tx).await;
+        if callbacks
+            .request_tool(owner, call_id, name, input)
+            .await
+            .is_err()
+        {
+            return Some("tool owner disconnected".into());
+        }
+        match rx.await {
+            Ok(out) => Some(out),
+            Err(_) => Some("tool call dropped".into()),
+        }
+    })
 }
 
 /// Load every persisted graph from `<dir>/graphs/*.json`. A node that was

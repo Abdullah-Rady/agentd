@@ -3,8 +3,11 @@ use crate::coordinator::Coordinator;
 use crate::embedding::EmbeddingBackend;
 use crate::provider::{OpenAiCompatibleProvider, Provider};
 use crate::session::SessionManager;
+use crate::tool_callbacks::ToolCallbackRegistry;
 use crate::tools::{BashTool, HttpGetTool, ReadFileTool, ToolRegistry, WriteFileTool};
+use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::RwLock;
 
 pub struct DaemonState {
     pub sessions: SessionManager,
@@ -12,6 +15,8 @@ pub struct DaemonState {
     pub cfg: Arc<Config>,
     pub coordinator: Coordinator,
     pub embedder: Arc<dyn EmbeddingBackend>,
+    pub callbacks: Arc<ToolCallbackRegistry>,
+    pub registered_tools: Arc<RwLock<HashMap<String, u64>>>, // tool name -> owner conn id
 }
 
 impl DaemonState {
@@ -38,9 +43,13 @@ impl DaemonState {
                 .unwrap_or_else(|| "text-embedding-3-small".into()),
             1536,
         ));
+        let callbacks = Arc::new(ToolCallbackRegistry::new());
+        let registered_tools = Arc::new(RwLock::new(HashMap::new()));
         let coordinator = Coordinator::new(
             provider,
             Arc::clone(&tools),
+            Arc::clone(&callbacks),
+            Arc::clone(&registered_tools),
             cfg.max_concurrency,
             cfg.per_session_quota,
             dir.clone(),
@@ -58,6 +67,8 @@ impl DaemonState {
             cfg,
             coordinator,
             embedder,
+            callbacks,
+            registered_tools,
         }
     }
     pub async fn shared(cfg: Arc<Config>, dir: std::path::PathBuf) -> Arc<Self> {

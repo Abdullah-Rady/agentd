@@ -14,7 +14,7 @@ pub struct ProviderRequest {
 #[derive(Debug, Clone)]
 pub enum ProviderOutcome {
     Text(String),
-    ToolCall(ToolCall),
+    ToolCall(Vec<ToolCall>),
     /// Simulated provider failure; `complete` returns it as an `Err`.
     Error(String),
 }
@@ -58,6 +58,8 @@ pub struct OpenAiCompatibleProvider {
     api_key: String,
     model: String,
     client: reqwest::Client,
+    /// Fallback ids for tool_calls whose `id` field is absent or non-numeric.
+    call_counter: std::sync::atomic::AtomicU64,
 }
 
 impl OpenAiCompatibleProvider {
@@ -67,6 +69,7 @@ impl OpenAiCompatibleProvider {
             api_key,
             model,
             client: reqwest::Client::new(),
+            call_counter: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -115,23 +118,94 @@ impl Provider for OpenAiCompatibleProvider {
             .await?;
         let choice = resp["choices"][0]["message"].clone();
         if let Some(calls) = choice["tool_calls"].as_array()
-            && let Some(call) = calls.first()
+            && !calls.is_empty()
         {
-            let name = call["function"]["name"].as_str().unwrap_or("").to_string();
-            let input = call["function"]["arguments"]
-                .as_str()
-                .and_then(|a| serde_json::from_str(a).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
-            return Ok(ProviderOutcome::ToolCall(agentd_core::ToolCall {
-                id: 0,
-                name,
-                input,
-            }));
+            return Ok(ProviderOutcome::ToolCall(parse_tool_calls(
+                &choice,
+                &self.call_counter,
+            )));
         }
         let text = choice["content"].as_str().unwrap_or("").to_string();
         Ok(ProviderOutcome::Text(text))
     }
     fn name(&self) -> &str {
         "openai-compatible"
+    }
+}
+
+/// Parse `message.tool_calls` from an OpenAI-compatible response. Every call's
+/// `id` is preserved when it parses as a number; otherwise (e.g. `call_abc123`)
+/// the shared counter supplies a fallback id so call_id correlation still works.
+fn parse_tool_calls(
+    choice: &serde_json::Value,
+    counter: &std::sync::atomic::AtomicU64,
+) -> Vec<ToolCall> {
+    choice["tool_calls"]
+        .as_array()
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|call| {
+                    let id = call["id"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or_else(|| {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        });
+                    let name = call["function"]["name"].as_str().unwrap_or("").to_string();
+                    let input = call["function"]["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str(a).ok())
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    ToolCall { id, name, input }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiple_tool_calls_and_preserves_ids() {
+        let choice = serde_json::json!({
+            "tool_calls": [
+                { "id": "7", "function": { "name": "a", "arguments": "{\"x\":1}" } },
+                { "id": "8", "function": { "name": "b", "arguments": "not-json" } },
+            ]
+        });
+        let calls = parse_tool_calls(&choice, &std::sync::atomic::AtomicU64::new(0));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, 7);
+        assert_eq!(calls[0].name, "a");
+        assert_eq!(calls[0].input["x"], 1);
+        assert_eq!(calls[1].id, 8);
+        assert_eq!(calls[1].name, "b");
+        assert_eq!(calls[1].input, serde_json::json!({}));
+    }
+
+    #[test]
+    fn non_numeric_ids_fall_back_to_counter() {
+        let choice = serde_json::json!({
+            "tool_calls": [
+                { "id": "call_abc", "function": { "name": "a", "arguments": "{}" } },
+                { "function": { "name": "b", "arguments": "{}" } },
+            ]
+        });
+        let counter = std::sync::atomic::AtomicU64::new(10);
+        let calls = parse_tool_calls(&choice, &counter);
+        assert_eq!(calls[0].id, 10);
+        assert_eq!(calls[1].id, 11);
+    }
+
+    #[test]
+    fn no_tool_calls_is_empty() {
+        let calls = parse_tool_calls(
+            &serde_json::json!({"content": "hi"}),
+            &std::sync::atomic::AtomicU64::new(0),
+        );
+        assert!(calls.is_empty());
     }
 }
