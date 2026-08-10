@@ -7,6 +7,7 @@ pub mod provider;
 pub mod server;
 pub mod session;
 pub mod state;
+pub mod tools;
 
 #[cfg(test)]
 pub mod testutil;

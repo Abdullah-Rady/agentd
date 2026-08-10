@@ -17,7 +17,7 @@ impl Daemon {
         let listener = TcpListener::bind(addr).await?;
         Ok(Self {
             listener,
-            state: DaemonState::shared(cfg, dir),
+            state: DaemonState::shared(cfg, dir).await,
         })
     }
 

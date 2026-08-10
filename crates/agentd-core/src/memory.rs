@@ -38,6 +38,14 @@ impl MemoryEntry {
             created_at: Utc::now(),
         }
     }
+
+    pub fn kind_short(&self) -> &'static str {
+        match self.kind {
+            MemoryKind::Fact => "fact",
+            MemoryKind::Preference => "pref",
+            MemoryKind::Learned => "learned",
+        }
+    }
 }
 
 #[cfg(test)]
