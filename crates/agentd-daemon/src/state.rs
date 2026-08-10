@@ -1,18 +1,20 @@
 use crate::config::Config;
+use crate::session::SessionManager;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
-#[derive(Default)]
 pub struct DaemonState {
-    // Session/graph/memory/tool state is added in later tasks.
-    pub _marker: (),
+    pub sessions: SessionManager,
+    pub cfg: Arc<Config>,
 }
 
 impl DaemonState {
-    pub fn new(_cfg: Arc<Config>) -> Self {
-        Self::default()
+    pub fn new(cfg: Arc<Config>, dir: std::path::PathBuf) -> Self {
+        Self {
+            sessions: SessionManager::load(dir),
+            cfg,
+        }
     }
-    pub fn shared(cfg: Arc<Config>) -> Arc<RwLock<Self>> {
-        Arc::new(RwLock::new(Self::new(cfg)))
+    pub fn shared(cfg: Arc<Config>, dir: std::path::PathBuf) -> Arc<Self> {
+        Arc::new(Self::new(cfg, dir))
     }
 }

@@ -9,15 +9,15 @@ use tokio::net::{TcpListener, TcpStream};
 
 pub struct Daemon {
     listener: TcpListener,
-    state: Arc<tokio::sync::RwLock<DaemonState>>,
+    state: Arc<DaemonState>,
 }
 
 impl Daemon {
-    pub async fn bind(addr: &str) -> Result<Self> {
+    pub async fn bind(addr: &str, cfg: Arc<Config>, dir: std::path::PathBuf) -> Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         Ok(Self {
             listener,
-            state: DaemonState::shared(Arc::new(Config::default())),
+            state: DaemonState::shared(cfg, dir),
         })
     }
 
@@ -38,10 +38,7 @@ impl Daemon {
     }
 }
 
-async fn handle_conn(
-    mut stream: TcpStream,
-    state: Arc<tokio::sync::RwLock<DaemonState>>,
-) -> Result<()> {
+async fn handle_conn(mut stream: TcpStream, state: Arc<DaemonState>) -> Result<()> {
     let (reader, mut writer) = stream.split();
     let mut lines = BufReader::new(reader).lines();
     while let Some(line) = lines.next_line().await? {
@@ -68,18 +65,52 @@ async fn handle_conn(
     Ok(())
 }
 
-async fn handle_request(req: Request, _state: &Arc<tokio::sync::RwLock<DaemonState>>) -> Reply {
+async fn handle_request(req: Request, state: &Arc<DaemonState>) -> Reply {
     match req.kind {
         RequestKind::Ping => Reply {
             id: req.id,
             kind: ReplyKind::Pong,
         },
-        _ => Reply {
+        RequestKind::CreateSession { name, project } => {
+            match state.sessions.create(name, project).await {
+                Ok(meta) => Reply {
+                    id: req.id,
+                    kind: ReplyKind::SessionCreated { meta },
+                },
+                Err(e) => err(req.id, agentd_protocol::ErrorCode::InvalidRequest, e),
+            }
+        }
+        RequestKind::ListSessions => Reply {
             id: req.id,
-            kind: ReplyKind::Err {
-                code: agentd_protocol::ErrorCode::Unsupported,
-                message: "not implemented yet".into(),
+            kind: ReplyKind::SessionList {
+                sessions: state.sessions.list().await,
             },
+        },
+        RequestKind::OpenSession { session_id } => match state.sessions.open(&session_id).await {
+            Ok(meta) => Reply {
+                id: req.id,
+                kind: ReplyKind::SessionOpened { meta },
+            },
+            Err(_) => err(
+                req.id,
+                agentd_protocol::ErrorCode::NotFound,
+                anyhow::anyhow!("session not found"),
+            ),
+        },
+        _ => err(
+            req.id,
+            agentd_protocol::ErrorCode::Unsupported,
+            anyhow::anyhow!("not implemented yet"),
+        ),
+    }
+}
+
+fn err(id: u64, code: agentd_protocol::ErrorCode, e: anyhow::Error) -> Reply {
+    Reply {
+        id,
+        kind: ReplyKind::Err {
+            code,
+            message: e.to_string(),
         },
     }
 }

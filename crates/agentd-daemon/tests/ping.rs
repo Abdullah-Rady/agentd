@@ -5,7 +5,10 @@ use tokio::net::TcpStream;
 
 #[tokio::test]
 async fn ping_roundtrips_over_tcp() {
-    let daemon = Daemon::bind("127.0.0.1:0").await.unwrap();
+    let dir = std::env::temp_dir().join(format!("agentd-ping-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = std::sync::Arc::new(agentd_daemon::config::Config::default());
+    let daemon = Daemon::bind("127.0.0.1:0", cfg, dir.clone()).await.unwrap();
     let addr = daemon.local_addr();
     let _handle = tokio::spawn(async move { daemon.run().await });
 
