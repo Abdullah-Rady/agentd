@@ -1,5 +1,5 @@
 use agentd_core::{Message, ToolCall, ToolDef};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -15,6 +15,8 @@ pub struct ProviderRequest {
 pub enum ProviderOutcome {
     Text(String),
     ToolCall(ToolCall),
+    /// Simulated provider failure; `complete` returns it as an `Err`.
+    Error(String),
 }
 
 #[async_trait]
@@ -41,7 +43,10 @@ impl MockProvider {
 impl Provider for MockProvider {
     async fn complete(&self, _req: &ProviderRequest) -> Result<ProviderOutcome> {
         let mut q = self.script.lock().unwrap();
-        Ok(q.pop_front().unwrap_or_else(|| self.default.clone()))
+        match q.pop_front().unwrap_or_else(|| self.default.clone()) {
+            ProviderOutcome::Error(msg) => Err(anyhow!("{msg}")),
+            other => Ok(other),
+        }
     }
     fn name(&self) -> &str {
         "mock"

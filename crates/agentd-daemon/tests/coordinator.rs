@@ -45,3 +45,100 @@ async fn dag_completes_in_topological_order() {
     );
     loop_handle.abort();
 }
+
+#[tokio::test]
+async fn failed_parent_blocks_descendants_transitively() {
+    let provider = Arc::new(MockProvider::new(
+        vec![ProviderOutcome::Error("boom".into())],
+        ProviderOutcome::Text("ok".into()),
+    ));
+    let tools = Arc::new(ToolRegistry::new());
+    let coord = Coordinator::new(provider, tools, 4, 2, std::path::PathBuf::new());
+    coord
+        .submit(
+            "s1".into(),
+            vec![
+                Task::new("a", "A", vec![], 0),
+                Task::new("b", "B", vec!["a".into()], 0),
+                Task::new("c", "C", vec!["a".into()], 0),
+                Task::new("d", "D", vec!["b".into(), "c".into()], 0),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let loop_handle = tokio::spawn({
+        let c = coord.clone();
+        async move {
+            let _ = c.run_loop().await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let graphs = coord.finished_graphs().await;
+    assert_eq!(graphs.len(), 1, "graph must reach Finished: {graphs:?}");
+    let (_, nodes) = graphs[0].clone();
+    let state = |tid: &str| nodes.iter().find(|n| n.task_id == tid).unwrap().state;
+    assert_eq!(state("a"), NodeState::Failed, "root failed: {nodes:?}");
+    assert_eq!(
+        state("b"),
+        NodeState::Blocked,
+        "direct dep blocked: {nodes:?}"
+    );
+    assert_eq!(
+        state("c"),
+        NodeState::Blocked,
+        "direct dep blocked: {nodes:?}"
+    );
+    assert_eq!(
+        state("d"),
+        NodeState::Blocked,
+        "transitive descendant blocked: {nodes:?}"
+    );
+    let a = nodes.iter().find(|n| n.task_id == "a").unwrap();
+    assert_eq!(a.failure_reason.as_deref(), Some("boom"));
+    loop_handle.abort();
+}
+
+#[tokio::test]
+async fn concurrency_limits_hold_across_many_graphs() {
+    let provider = Arc::new(MockProvider::new(
+        vec![],
+        ProviderOutcome::Text("ok".into()),
+    ));
+    let tools = Arc::new(ToolRegistry::new());
+    let coord = Coordinator::new(provider, tools, 2, 2, std::path::PathBuf::new());
+    for s in ["s1", "s2"] {
+        for gi in 0..3 {
+            coord
+                .submit(
+                    s.into(),
+                    (0..6)
+                        .map(|i| Task::new(&format!("{s}-{gi}-{i}"), "T", vec![], 2))
+                        .collect(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let loop_handle = tokio::spawn({
+        let c = coord.clone();
+        async move {
+            let _ = c.run_loop().await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+
+    assert!(
+        coord.peak_in_flight() <= 2,
+        "peak in flight {} exceeded global max_concurrency and per-session quota (both 2)",
+        coord.peak_in_flight()
+    );
+    assert_eq!(
+        coord.finished_graphs().await.len(),
+        6,
+        "all six graphs must finish"
+    );
+    loop_handle.abort();
+}

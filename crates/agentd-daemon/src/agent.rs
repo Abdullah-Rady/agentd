@@ -41,6 +41,7 @@ impl Agent {
             };
             match self.provider.complete(&req).await? {
                 ProviderOutcome::Text(t) => return Ok(t),
+                ProviderOutcome::Error(msg) => return Err(anyhow!("{msg}")),
                 ProviderOutcome::ToolCall(call) => {
                     let output = if let Some(out) = resolve_external(&call) {
                         out

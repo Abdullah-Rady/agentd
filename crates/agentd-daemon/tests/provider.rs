@@ -29,3 +29,20 @@ async fn mock_provider_plays_script() {
         matches!(p.complete(&req).await.unwrap(), ProviderOutcome::Text(t) if t == "final answer")
     );
 }
+
+#[tokio::test]
+async fn mock_provider_propagates_error_outcome() {
+    let p = MockProvider::new(
+        vec![ProviderOutcome::Error("boom".into())],
+        ProviderOutcome::Text("ok".into()),
+    );
+    let req = ProviderRequest {
+        system: String::new(),
+        messages: vec![],
+        tools: vec![],
+    };
+    let err = p.complete(&req).await.unwrap_err();
+    assert!(err.to_string().contains("boom"));
+    // error does not consume the fallback default
+    assert!(matches!(p.complete(&req).await.unwrap(), ProviderOutcome::Text(t) if t == "ok"));
+}

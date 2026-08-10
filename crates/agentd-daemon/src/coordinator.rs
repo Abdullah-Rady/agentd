@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentd_core::{GraphStatus, NodeState, Task, TaskGraph};
@@ -24,6 +25,7 @@ struct CoordInner {
     in_flight: RwLock<HashMap<String, usize>>, // session_id -> active nodes
     quota: usize,
     max_concurrency: usize,
+    peak_in_flight: AtomicUsize,
     dir: PathBuf,
 }
 
@@ -43,9 +45,15 @@ impl Coordinator {
                 in_flight: RwLock::new(HashMap::new()),
                 quota,
                 max_concurrency,
+                peak_in_flight: AtomicUsize::new(0),
                 dir,
             }),
         }
+    }
+
+    /// Highest simultaneous node count ever scheduled across all sessions.
+    pub fn peak_in_flight(&self) -> usize {
+        self.inner.peak_in_flight.load(Ordering::SeqCst)
     }
 
     pub async fn submit(&self, session_id: String, tasks: Vec<Task>) -> Result<String> {
@@ -122,25 +130,11 @@ impl Coordinator {
     }
 
     async fn tick(&self) {
-        let (in_flight_total, sessions_in_flight) = {
-            let in_flight = self.inner.in_flight.read().await;
-            let total: usize = in_flight.values().sum();
-            (total, in_flight.clone())
-        };
-        let free = self.inner.max_concurrency.saturating_sub(in_flight_total);
-        if free == 0 {
-            return;
-        }
-
         let mut graphs = self.inner.graphs.write().await;
         // collect runnable nodes
         let mut scheduled: Vec<(String, String, String)> = Vec::new(); // (graph_id, session_id, task_id)
         for (gid, g) in graphs.iter_mut() {
             if g.status != GraphStatus::Running && g.status != GraphStatus::Pending {
-                continue;
-            }
-            let session_used = sessions_in_flight.get(&g.session_id).copied().unwrap_or(0);
-            if session_used >= self.inner.quota {
                 continue;
             }
             let candidate: Option<String> = g
@@ -155,25 +149,39 @@ impl Coordinator {
                     })
                 })
                 .map(|n| n.task_id.clone());
-            if let Some(tid) = candidate {
-                if let Some(n) = g.node_mut(&tid) {
-                    n.state = NodeState::Ready;
-                }
-                scheduled.push((gid.clone(), g.session_id.clone(), tid));
+            let Some(tid) = candidate else {
+                continue;
+            };
+
+            // Enforce limits at scheduling time with CURRENT counts so that
+            // one node per graph can never over-subscribe global concurrency
+            // or the per-session quota.
+            let mut in_flight = self.inner.in_flight.write().await;
+            let total: usize = in_flight.values().sum();
+            if total >= self.inner.max_concurrency {
+                continue;
             }
+            let session_used = in_flight.get(&g.session_id).copied().unwrap_or(0);
+            if session_used >= self.inner.quota {
+                continue;
+            }
+            *in_flight.entry(g.session_id.clone()).or_insert(0) += 1;
+            let new_total: usize = in_flight.values().sum();
+            self.inner
+                .peak_in_flight
+                .fetch_max(new_total, Ordering::SeqCst);
+            drop(in_flight);
+
+            if let Some(n) = g.node_mut(&tid) {
+                n.state = NodeState::Ready;
+            }
+            scheduled.push((gid.clone(), g.session_id.clone(), tid));
         }
         if scheduled.is_empty() {
             return;
         }
 
         for (gid, session_id, task_id) in scheduled {
-            *self
-                .inner
-                .in_flight
-                .write()
-                .await
-                .entry(session_id.clone())
-                .or_insert(0) += 1;
             let graph_id = gid.clone();
             let task_id2 = task_id.clone();
             let agent = Agent {
@@ -252,35 +260,50 @@ impl Coordinator {
                 }
             }
             if became_failed {
-                self.block_dependents(&mut graphs, &graph_id, &task_id);
+                self.propagate_blocked(&mut graphs, &graph_id);
             }
         }
         self.check_finished(&graph_id).await;
         Ok(())
     }
 
-    fn block_dependents(
-        &self,
-        graphs: &mut HashMap<String, TaskGraph>,
-        graph_id: &str,
-        failed_task: &str,
-    ) {
-        let affected: Vec<String> = graphs
-            .get(graph_id)
-            .map(|g| {
-                g.nodes
-                    .iter()
-                    .filter(|n| g.deps_of(&n.task_id).contains(&failed_task.to_string()))
-                    .map(|n| n.task_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for tid in affected {
-            if let Some(g) = graphs.get_mut(graph_id)
-                && let Some(n) = g.node_mut(&tid)
-                && (n.state == NodeState::Queued || n.state == NodeState::Ready)
-            {
-                n.state = NodeState::Blocked;
+    /// Transitive blocking: any node whose dependencies are all terminal
+    /// (Failed/Blocked/Cancelled) can never run, so mark it Blocked, and
+    /// repeat to closure so descendants of blocked nodes are blocked too.
+    fn propagate_blocked(&self, graphs: &mut HashMap<String, TaskGraph>, graph_id: &str) {
+        let Some(g) = graphs.get_mut(graph_id) else {
+            return;
+        };
+        loop {
+            let newly_blocked: Vec<String> = g
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.state, NodeState::Queued | NodeState::Ready))
+                .filter(|n| {
+                    let deps = g.deps_of(&n.task_id);
+                    !deps.is_empty()
+                        && deps.iter().all(|d| {
+                            g.node(d)
+                                .map(|dn| {
+                                    matches!(
+                                        dn.state,
+                                        NodeState::Failed
+                                            | NodeState::Blocked
+                                            | NodeState::Cancelled
+                                    )
+                                })
+                                .unwrap_or(false)
+                        })
+                })
+                .map(|n| n.task_id.clone())
+                .collect();
+            if newly_blocked.is_empty() {
+                return;
+            }
+            for tid in newly_blocked {
+                if let Some(n) = g.node_mut(&tid) {
+                    n.state = NodeState::Blocked;
+                }
             }
         }
     }
