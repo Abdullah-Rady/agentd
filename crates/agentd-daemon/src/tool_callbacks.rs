@@ -9,6 +9,10 @@ pub struct ToolCallbackRegistry {
     /// conn_id -> call_ids that conn still owes a reply for
     pending_conns: RwLock<HashMap<u64, HashSet<u64>>>,
     conn_events: RwLock<HashMap<u64, mpsc::Sender<Event>>>,
+    /// graph_id -> owning conn_id. Coordinator-emitted graph-scoped events
+    /// (`GraphUpdated`, `MemoryInjected`) route through this so a graph's
+    /// events reach only the connection that submitted it.
+    graph_to_conn: RwLock<HashMap<String, u64>>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -24,6 +28,7 @@ impl ToolCallbackRegistry {
             pending: RwLock::new(HashMap::new()),
             pending_conns: RwLock::new(HashMap::new()),
             conn_events: RwLock::new(HashMap::new()),
+            graph_to_conn: RwLock::new(HashMap::new()),
             next_id: Default::default(),
         }
     }
@@ -39,6 +44,10 @@ impl ToolCallbackRegistry {
     /// forever (leaking its in_flight slot / session quota).
     pub async fn deregister_conn(&self, conn_id: u64) {
         self.conn_events.write().await.remove(&conn_id);
+        self.graph_to_conn
+            .write()
+            .await
+            .retain(|_, owner| *owner != conn_id);
         let call_ids = self.pending_conns.write().await.remove(&conn_id);
         if let Some(call_ids) = call_ids {
             let mut pending = self.pending.write().await;
@@ -123,12 +132,32 @@ impl ToolCallbackRegistry {
         tx.send(ev).await?;
         Ok(())
     }
+    /// Record that `graph_id` belongs to `conn_id`; the conn receives that
+    /// graph's coordinator events. Called when a graph is accepted.
+    pub async fn bind_graph(&self, graph_id: String, conn_id: u64) {
+        self.graph_to_conn.write().await.insert(graph_id, conn_id);
+    }
+    /// Send an event to the connection that owns `graph_id`, if any. Graphs
+    /// owned by a conn that has since dropped are dropped here — no leak.
+    pub async fn route_graph_event(&self, graph_id: &str, ev: Event) -> Result<()> {
+        let conn_id = {
+            let map = self.graph_to_conn.read().await;
+            map.get(graph_id).copied()
+        };
+        match conn_id {
+            Some(conn_id) => self.route_event_to_conn(conn_id, ev).await,
+            None => Ok(()),
+        }
+    }
     /// Send an event to every registered connection. Used for events the
     /// daemon cannot attribute to a single owner conn (e.g. memory injection
     /// during a graph run).
     pub async fn broadcast_event(&self, ev: Event) {
-        let conns = self.conn_events.read().await;
-        for tx in conns.values() {
+        let txs: Vec<mpsc::Sender<Event>> = {
+            let conns = self.conn_events.read().await;
+            conns.values().cloned().collect()
+        };
+        for tx in txs {
             let _ = tx.send(ev.clone()).await;
         }
     }

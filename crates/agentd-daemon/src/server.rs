@@ -19,10 +19,16 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn bind(addr: &str, cfg: Arc<Config>, dir: std::path::PathBuf) -> Result<Self> {
+        Self::bind_state(addr, DaemonState::shared(cfg, dir).await).await
+    }
+
+    /// Bind over a pre-built state. Tests inject a mock provider via
+    /// `DaemonState::shared_with` and pass the state here.
+    pub async fn bind_state(addr: &str, state: Arc<DaemonState>) -> Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         Ok(Self {
             listener,
-            state: DaemonState::shared(cfg, dir).await,
+            state,
             next_conn: AtomicU64::new(1),
         })
     }
@@ -154,10 +160,16 @@ async fn handle_request(req: Request, state: &Arc<DaemonState>, conn_id: u64) ->
         },
         RequestKind::SubmitTaskGraph { session_id, tasks } => {
             match state.coordinator.submit(session_id, tasks).await {
-                Ok(graph_id) => Reply {
-                    id: req.id,
-                    kind: ReplyKind::GraphAccepted { graph_id },
-                },
+                Ok(graph_id) => {
+                    // Attribute the graph to this conn so the coordinator's
+                    // graph-scoped events (GraphUpdated, MemoryInjected) route
+                    // here and only here.
+                    state.callbacks.bind_graph(graph_id.clone(), conn_id).await;
+                    Reply {
+                        id: req.id,
+                        kind: ReplyKind::GraphAccepted { graph_id },
+                    }
+                }
                 Err(e) => err(req.id, agentd_protocol::ErrorCode::InvalidGraph, e),
             }
         }

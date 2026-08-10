@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentd_core::{GraphStatus, NodeState, Task, TaskGraph, ToolCall};
-use agentd_protocol::{Event, NodeStatus};
+use agentd_protocol::{Event, NodeDelta, NodeStatus};
 use anyhow::{Result, anyhow};
 use tokio::sync::RwLock;
 
@@ -15,6 +15,24 @@ use crate::memory::MemoryStore;
 use crate::provider::Provider;
 use crate::tool_callbacks::ToolCallbackRegistry;
 use crate::tools::ToolRegistry;
+
+/// Receives graph-scoped events emitted by the coordinator. The coordinator
+/// knows the graph but not the connection that owns it, so attribution is
+/// delegated here. `DaemonState` routes to the graph's owning conn; standalone
+/// coordinator tests use `NoopEventSink`.
+#[async_trait::async_trait]
+pub trait EventSink: Send + Sync {
+    async fn emit_graph(&self, graph_id: &str, ev: Event);
+}
+
+/// Discard graph events. Used by standalone coordinator construction paths
+/// that have no daemon/conns to route to.
+pub struct NoopEventSink;
+
+#[async_trait::async_trait]
+impl EventSink for NoopEventSink {
+    async fn emit_graph(&self, _graph_id: &str, _ev: Event) {}
+}
 
 #[derive(Clone)]
 pub struct Coordinator {
@@ -26,6 +44,7 @@ pub struct CoordInner {
     tools: Arc<ToolRegistry>,
     callbacks: Arc<ToolCallbackRegistry>,
     registered_tools: Arc<RwLock<HashMap<String, u64>>>, // tool name -> owner conn id
+    event_sink: Arc<dyn EventSink>,
     pub graphs: RwLock<HashMap<String, TaskGraph>>,
     in_flight: RwLock<HashMap<String, usize>>, // session_id -> active nodes
     quota: usize,
@@ -59,6 +78,7 @@ impl Coordinator {
             tools,
             callbacks,
             registered_tools,
+            Arc::new(NoopEventSink),
             max_concurrency,
             quota,
             dir.clone(),
@@ -84,6 +104,7 @@ impl Coordinator {
             tools,
             Arc::new(ToolCallbackRegistry::new()),
             Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(NoopEventSink),
             max_concurrency,
             quota,
             dir,
@@ -98,6 +119,7 @@ impl Coordinator {
         tools: Arc<ToolRegistry>,
         callbacks: Arc<ToolCallbackRegistry>,
         registered_tools: Arc<RwLock<HashMap<String, u64>>>,
+        event_sink: Arc<dyn EventSink>,
         max_concurrency: usize,
         quota: usize,
         dir: PathBuf,
@@ -111,6 +133,7 @@ impl Coordinator {
                 tools,
                 callbacks,
                 registered_tools,
+                event_sink,
                 graphs: RwLock::new(graphs),
                 in_flight: RwLock::new(HashMap::new()),
                 quota,
@@ -193,6 +216,7 @@ impl Coordinator {
     }
 
     pub async fn cancel(&self, graph_id: &str) -> Result<()> {
+        let mut deltas = Vec::new();
         {
             let mut graphs = self.inner.graphs.write().await;
             let g = graphs
@@ -206,12 +230,20 @@ impl Coordinator {
                     n.state,
                     NodeState::Queued | NodeState::Ready | NodeState::Running
                 ) {
+                    deltas.push(NodeDelta {
+                        task_id: n.task_id.clone(),
+                        from: n.state,
+                        to: NodeState::Cancelled,
+                    });
                     n.state = NodeState::Cancelled;
                 }
             }
             g.status = GraphStatus::Cancelled;
         }
         self.persist_graph(graph_id).await;
+        if !deltas.is_empty() {
+            self.emit_graph_updated(graph_id, deltas).await;
+        }
         Ok(())
     }
 
@@ -244,10 +276,28 @@ impl Coordinator {
         }
     }
 
+    /// Send a graph-scoped event through the event sink (routes to the graph's
+    /// owning connection in the daemon; dropped elsewhere).
+    async fn emit_graph_event(&self, graph_id: &str, ev: Event) {
+        self.inner.event_sink.emit_graph(graph_id, ev).await;
+    }
+
+    async fn emit_graph_updated(&self, graph_id: &str, node_deltas: Vec<NodeDelta>) {
+        self.emit_graph_event(
+            graph_id,
+            Event::GraphUpdated {
+                graph_id: graph_id.to_string(),
+                node_deltas,
+            },
+        )
+        .await;
+    }
+
     async fn tick(&self) {
         let mut graphs = self.inner.graphs.write().await;
         // collect runnable nodes
         let mut scheduled: Vec<(String, String, String)> = Vec::new(); // (graph_id, session_id, task_id)
+        let mut scheduled_deltas: Vec<(String, String, NodeState, NodeState)> = Vec::new();
         for (gid, g) in graphs.iter_mut() {
             if g.status != GraphStatus::Running && g.status != GraphStatus::Pending {
                 continue;
@@ -289,11 +339,32 @@ impl Coordinator {
 
             if let Some(n) = g.node_mut(&tid) {
                 n.state = NodeState::Ready;
+                scheduled_deltas.push((
+                    gid.clone(),
+                    tid.clone(),
+                    NodeState::Queued,
+                    NodeState::Ready,
+                ));
             }
             scheduled.push((gid.clone(), g.session_id.clone(), tid));
         }
+        // Release the graph write lock before emitting/sending events: an
+        // awaited `tx.send` on a backed-up conn channel must not stall the
+        // scheduler.
+        drop(graphs);
         if scheduled.is_empty() {
             return;
+        }
+
+        let mut by_graph: HashMap<String, Vec<NodeDelta>> = HashMap::new();
+        for (gid, task_id, from, to) in scheduled_deltas {
+            by_graph
+                .entry(gid)
+                .or_default()
+                .push(NodeDelta { task_id, from, to });
+        }
+        for (gid, deltas) in by_graph {
+            self.emit_graph_updated(&gid, deltas).await;
         }
 
         for (gid, session_id, task_id) in scheduled {
@@ -319,6 +390,24 @@ impl Coordinator {
         agent: Agent,
         session_id: String,
     ) -> Result<()> {
+        {
+            let mut graphs = self.inner.graphs.write().await;
+            if let Some(g) = graphs.get_mut(&graph_id)
+                && let Some(node) = g.node_mut(&task_id)
+            {
+                node.state = NodeState::Running;
+            }
+        }
+        self.emit_graph_updated(
+            &graph_id,
+            vec![NodeDelta {
+                task_id: task_id.clone(),
+                from: NodeState::Ready,
+                to: NodeState::Running,
+            }],
+        )
+        .await;
+
         let task_prompt = {
             let graphs = self.inner.graphs.read().await;
             let g = graphs.get(&graph_id).ok_or_else(|| anyhow!("graph gone"))?;
@@ -350,13 +439,14 @@ impl Coordinator {
                 .lock()
                 .unwrap()
                 .push(memory_ids.clone());
-            self.inner
-                .callbacks
-                .broadcast_event(Event::MemoryInjected {
+            self.emit_graph_event(
+                &graph_id,
+                Event::MemoryInjected {
                     session_id: session_id.clone(),
                     memory_ids,
-                })
-                .await;
+                },
+            )
+            .await;
         }
         let prompt = {
             let mut p = task_prompt;
@@ -396,6 +486,7 @@ impl Coordinator {
 
         self.inner.interrupts.write().await.remove(&interrupt_key);
 
+        let mut node_deltas: Vec<NodeDelta> = Vec::new();
         {
             let mut graphs = self.inner.graphs.write().await;
             *self
@@ -413,23 +504,41 @@ impl Coordinator {
                         Ok(report) => {
                             node.state = NodeState::Done;
                             node.report = Some(report);
+                            node_deltas.push(NodeDelta {
+                                task_id: task_id.clone(),
+                                from: NodeState::Running,
+                                to: NodeState::Done,
+                            });
                         }
                         Err(e) => {
                             if node.retries < max_retries {
                                 node.retries += 1;
                                 node.state = NodeState::Queued;
+                                node_deltas.push(NodeDelta {
+                                    task_id: task_id.clone(),
+                                    from: NodeState::Running,
+                                    to: NodeState::Queued,
+                                });
                             } else {
                                 node.state = NodeState::Failed;
                                 node.failure_reason = Some(e.to_string());
                                 became_failed = true;
+                                node_deltas.push(NodeDelta {
+                                    task_id: task_id.clone(),
+                                    from: NodeState::Running,
+                                    to: NodeState::Failed,
+                                });
                             }
                         }
                     }
                 }
             }
             if became_failed {
-                self.propagate_blocked(&mut graphs, &graph_id);
+                node_deltas.extend(self.propagate_blocked(&mut graphs, &graph_id));
             }
+        }
+        if !node_deltas.is_empty() {
+            self.emit_graph_updated(&graph_id, node_deltas).await;
         }
         self.check_finished(&graph_id).await;
         self.persist_graph(&graph_id).await;
@@ -441,10 +550,16 @@ impl Coordinator {
     /// Blocked — regardless of whether its other deps are terminal yet. A
     /// mixed dep set like [Done, Failed] means the node can never run, even
     /// though it is not eligible to be scheduled. Repeat to closure so
-    /// descendants of blocked nodes are blocked too.
-    fn propagate_blocked(&self, graphs: &mut HashMap<String, TaskGraph>, graph_id: &str) {
+    /// descendants of blocked nodes are blocked too. Returns the resulting
+    /// node deltas so the caller can emit them as `GraphUpdated`.
+    fn propagate_blocked(
+        &self,
+        graphs: &mut HashMap<String, TaskGraph>,
+        graph_id: &str,
+    ) -> Vec<NodeDelta> {
+        let mut deltas = Vec::new();
         let Some(g) = graphs.get_mut(graph_id) else {
-            return;
+            return deltas;
         };
         loop {
             let newly_blocked: Vec<String> = g
@@ -470,10 +585,15 @@ impl Coordinator {
                 .map(|n| n.task_id.clone())
                 .collect();
             if newly_blocked.is_empty() {
-                return;
+                return deltas;
             }
             for tid in newly_blocked {
                 if let Some(n) = g.node_mut(&tid) {
+                    deltas.push(NodeDelta {
+                        task_id: tid.clone(),
+                        from: n.state,
+                        to: NodeState::Blocked,
+                    });
                     n.state = NodeState::Blocked;
                 }
             }
@@ -481,20 +601,30 @@ impl Coordinator {
     }
 
     async fn check_finished(&self, graph_id: &str) {
-        let mut graphs = self.inner.graphs.write().await;
-        if let Some(g) = graphs.get_mut(graph_id) {
-            if g.status == GraphStatus::Cancelled {
-                return;
+        let mut became_finished = false;
+        {
+            let mut graphs = self.inner.graphs.write().await;
+            if let Some(g) = graphs.get_mut(graph_id) {
+                if g.status == GraphStatus::Cancelled {
+                    return;
+                }
+                let all_terminal = g.nodes.iter().all(|n| {
+                    matches!(
+                        n.state,
+                        NodeState::Done
+                            | NodeState::Failed
+                            | NodeState::Blocked
+                            | NodeState::Cancelled
+                    )
+                });
+                if all_terminal && g.status != GraphStatus::Finished {
+                    g.status = GraphStatus::Finished;
+                    became_finished = true;
+                }
             }
-            let all_terminal = g.nodes.iter().all(|n| {
-                matches!(
-                    n.state,
-                    NodeState::Done | NodeState::Failed | NodeState::Blocked | NodeState::Cancelled
-                )
-            });
-            if all_terminal {
-                g.status = GraphStatus::Finished;
-            }
+        }
+        if became_finished {
+            self.emit_graph_updated(graph_id, Vec::new()).await;
         }
     }
 
