@@ -4,6 +4,11 @@ use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Read timeout for provider HTTP calls. An upstream that never terminates an
+/// SSE stream (or just stalls) must not hang a node forever holding its slot.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct ProviderRequest {
@@ -158,7 +163,10 @@ impl OpenAiCompatibleProvider {
             base_url,
             api_key,
             model,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .build()
+                .expect("reqwest client build"),
             call_counter: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -193,20 +201,12 @@ impl OpenAiCompatibleProvider {
         body
     }
 
-    fn parse_choice(&self, choice: &serde_json::Value) -> ProviderOutcome {
-        if let Some(calls) = choice["tool_calls"].as_array()
-            && !calls.is_empty()
-        {
-            return ProviderOutcome::ToolCall(parse_tool_calls(choice, &self.call_counter));
-        }
-        let text = choice["content"].as_str().unwrap_or("").to_string();
-        ProviderOutcome::Text(text)
-    }
-
     /// Parse a buffered SSE response body into provider events. Lines prefixed
     /// `data: ` carry either `[DONE]` or a chunk whose `choices[0].delta`
     /// holds `content` (string, may be null) and/or `tool_calls` fragments.
     /// Tool-call arguments accumulate by `index` until the stream ends.
+    /// Chunks with a missing/null/empty `choices` array are skipped — they are
+    /// legal SSE heartbeat/keep-alive lines and must not panic the parse.
     fn parse_sse(&self, text: &str) -> Vec<ProviderEvent> {
         let mut events = Vec::new();
         let mut arg_bufs: Vec<String> = Vec::new();
@@ -224,7 +224,10 @@ impl OpenAiCompatibleProvider {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                 continue;
             };
-            let Some(delta) = v["choices"][0]["delta"].as_object() else {
+            let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) else {
+                continue;
+            };
+            let Some(delta) = choice.get("delta").and_then(|d| d.as_object()) else {
                 continue;
             };
             if let Some(content) = delta.get("content").and_then(serde_json::Value::as_str)
@@ -293,16 +296,15 @@ impl Provider for OpenAiCompatibleProvider {
             .json(&self.build_body(req, false))
             .send()
             .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
-            .await?;
-        Ok(self.parse_choice(&resp["choices"][0]["message"]))
+            .error_for_status()?;
+        let body = resp.text().await?;
+        Ok(parse_chat_response(&body, &self.call_counter)?)
     }
 
     /// POST with `"stream": true` and parse the buffered SSE response into
     /// `TextDelta`/`ToolCall`/`Done` events. If the upstream ignores streaming
-    /// and returns a normal JSON body (no `data:` lines), fall back to parsing
-    /// it like `complete` — one delta + `Done`.
+    /// and returns a normal JSON body, fall back to parsing it like `complete`
+    /// — one delta + `Done`.
     async fn complete_stream(
         &self,
         req: &ProviderRequest,
@@ -321,13 +323,23 @@ impl Provider for OpenAiCompatibleProvider {
             .send()
             .await?
             .error_for_status()?;
+        // Distinguish SSE from a JSON body by content-type when the server
+        // provides it, else by the first non-whitespace byte. A substring
+        // `contains("data:")` check misroutes a JSON body that merely mentions
+        // "data:" (a field value) into the SSE parser, producing an empty round
+        // that trips the agent loop guard.
+        let is_event_stream = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.contains("text/event-stream"))
+            .unwrap_or(false);
         let text = resp.text().await?;
-        let events = if text.contains("data:") {
+        let trimmed = text.trim_start();
+        let events = if is_event_stream || trimmed.starts_with("data:") {
             self.parse_sse(&text)
         } else {
-            // Non-stream response: reuse the single-round parsing.
-            let v: serde_json::Value = serde_json::from_str(&text)?;
-            let mut evs = vec![match self.parse_choice(&v["choices"][0]["message"]) {
+            let mut evs = vec![match parse_chat_response(&text, &self.call_counter)? {
                 ProviderOutcome::Text(t) => ProviderEvent::TextDelta(t),
                 ProviderOutcome::ToolCall(calls) => ProviderEvent::ToolCall(calls),
                 ProviderOutcome::Error(msg) => return Err(anyhow!("{msg}")),
@@ -341,6 +353,44 @@ impl Provider for OpenAiCompatibleProvider {
     fn name(&self) -> &str {
         "openai-compatible"
     }
+}
+
+/// Parse one `choices[0]` element into a `ProviderOutcome`. Access is via
+/// `.get()` so a missing/null `message` field cannot panic the parse.
+fn parse_choice_value(
+    choice: &serde_json::Value,
+    counter: &std::sync::atomic::AtomicU64,
+) -> ProviderOutcome {
+    if let Some(calls) = choice.get("tool_calls").and_then(|v| v.as_array())
+        && !calls.is_empty()
+    {
+        return ProviderOutcome::ToolCall(parse_tool_calls(choice, counter));
+    }
+    let text = choice
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    ProviderOutcome::Text(text)
+}
+
+/// Parse a non-stream chat-completions response body. `choices` missing,
+/// null, non-array, or empty is an error — NOT a panic. Indexing the raw JSON
+/// with `["choices"][0]` panics on any of those shapes, which killed the
+/// spawned node task and leaked its slot.
+fn parse_chat_response(
+    body: &str,
+    counter: &std::sync::atomic::AtomicU64,
+) -> Result<ProviderOutcome> {
+    let v: serde_json::Value = serde_json::from_str(body)?;
+    let choice = v["choices"]
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(|| anyhow!("missing choices"))?;
+    let message = choice
+        .get("message")
+        .ok_or_else(|| anyhow!("missing message"))?;
+    Ok(parse_choice_value(message, counter))
 }
 
 /// Parse `message.tool_calls` from an OpenAI-compatible response. Every call's
@@ -417,6 +467,45 @@ mod tests {
             &std::sync::atomic::AtomicU64::new(0),
         );
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn parse_chat_response_missing_choices_is_error_not_panic() {
+        let err = parse_chat_response("{}", &std::sync::atomic::AtomicU64::new(0)).unwrap_err();
+        assert!(err.to_string().contains("missing choices"));
+    }
+
+    #[test]
+    fn parse_chat_response_empty_choices_is_error_not_panic() {
+        let err = parse_chat_response(r#"{"choices":[]}"#, &std::sync::atomic::AtomicU64::new(0))
+            .unwrap_err();
+        assert!(err.to_string().contains("missing choices"));
+    }
+
+    #[test]
+    fn parse_chat_response_parses_text_message() {
+        let out = parse_chat_response(
+            r#"{"choices":[{"message":{"content":"hi"}}]}"#,
+            &std::sync::atomic::AtomicU64::new(0),
+        )
+        .unwrap();
+        assert!(matches!(out, ProviderOutcome::Text(t) if t == "hi"));
+    }
+
+    #[test]
+    fn parse_sse_skips_chunks_with_missing_or_empty_choices() {
+        let p = OpenAiCompatibleProvider::new("http://x".into(), "k".into(), "m".into());
+        let sse = concat!(
+            "data: {}\n",
+            "data: {\"choices\":[]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n",
+            "data: [DONE]\n",
+        );
+        let events = p.parse_sse(sse);
+        match events.as_slice() {
+            [ProviderEvent::TextDelta(t), ProviderEvent::Done] => assert_eq!(t, "ok"),
+            other => panic!("unexpected events: {other:?}"),
+        }
     }
 
     #[test]

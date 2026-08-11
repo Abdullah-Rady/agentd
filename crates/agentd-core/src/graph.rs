@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Per-process suffix so graph ids stay unique when two graphs are created in
+/// the same millisecond. `timestamp_millis()` alone collides under rapid
+/// submissions, silently overwriting the earlier entry in the map and on disk.
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,7 +97,11 @@ impl TaskGraph {
         validate_graph(&tasks)?;
         let nodes = tasks.iter().map(|t| Node::new(t.id.clone())).collect();
         Ok(Self {
-            id: format!("g-{}", chrono::Utc::now().timestamp_millis()),
+            id: format!(
+                "g-{}-{}",
+                chrono::Utc::now().timestamp_millis(),
+                NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed)
+            ),
             session_id,
             nodes,
             status: GraphStatus::Pending,
@@ -207,6 +217,15 @@ mod tests {
             validate_graph(&tasks),
             Err(GraphValidationError::MissingDependency(id)) if id == "ghost"
         ));
+    }
+
+    #[test]
+    fn graph_ids_unique_across_rapid_creation() {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let g = TaskGraph::new("s".into(), vec![Task::new("a", "A", vec![], 0)]).unwrap();
+            assert!(ids.insert(g.id.clone()), "duplicate graph id: {}", g.id);
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::time::Duration;
 
 #[async_trait]
 pub trait EmbeddingBackend: Send + Sync {
@@ -57,7 +58,10 @@ impl OpenAiEmbedding {
             base_url,
             api_key,
             model,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("reqwest client build"),
             dim,
         }
     }

@@ -264,7 +264,11 @@ async fn handle_request(req: Request, state: &Arc<DaemonState>, conn_id: u64) ->
             session_id,
             worker_id,
             text,
-        } => match state.coordinator.send_message(&worker_id, text).await {
+        } => match state
+            .coordinator
+            .send_message(&session_id, &worker_id, text)
+            .await
+        {
             Ok(()) => Reply {
                 id: req.id,
                 kind: ReplyKind::SendMessageAck { session_id },

@@ -90,8 +90,14 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
         let entries = self.entries.read().await;
-        let q = embedder.embed(&[text.to_string()]).await?;
-        let qv = &q[0];
+        // Embedding is best-effort: if the backend fails (no api_key, timeout,
+        // malformed reply) fall back to keyword/tag-only matching instead of
+        // bailing. A caller that queries mid-task must never wedge on an
+        // embedding outage — a failed `embed` must not take the whole node down.
+        let qv: Option<Vec<f32>> = match embedder.embed(&[text.to_string()]).await {
+            Ok(v) if !v.is_empty() => Some(v[0].clone()),
+            _ => None,
+        };
         let vectors = self.vectors.read().await;
         let mut scored: Vec<(f32, MemoryEntry)> = Vec::new();
         for e in entries.iter() {
@@ -108,8 +114,8 @@ impl MemoryStore {
                 .tags
                 .iter()
                 .any(|t| kw.contains(&t.to_lowercase()) || t.to_lowercase().contains(&kw));
-            let cos = match vectors.get(&e.id) {
-                Some(v) => cosine(qv, v),
+            let cos = match &qv {
+                Some(qv) => vectors.get(&e.id).map(|v| cosine(qv, v)).unwrap_or(0.0),
                 None => 0.0,
             };
             let score = if tag_hit { cos.max(0.5) + 1.0 } else { cos };

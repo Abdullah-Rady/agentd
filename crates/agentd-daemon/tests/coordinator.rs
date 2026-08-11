@@ -1,19 +1,103 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agentd_core::{NodeState, Task};
+use agentd_core::{GraphStatus, NodeState, Task};
 use agentd_daemon::coordinator::Coordinator;
-use agentd_daemon::provider::{MockProvider, ProviderOutcome};
+use agentd_daemon::provider::{
+    MockProvider, Provider, ProviderEvent, ProviderOutcome, ProviderRequest,
+};
 use agentd_daemon::tool_callbacks::ToolCallbackRegistry;
 use agentd_daemon::tools::ToolRegistry;
+use async_trait::async_trait;
+use futures::stream::{self, BoxStream};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_dir() -> PathBuf {
     let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
     std::env::temp_dir().join(format!("agentd-coord-{}-{n}", std::process::id()))
+}
+
+/// Provider whose `complete_stream` blocks until released. Lets a test hold a
+/// node in `Running` long enough to `cancel()` it mid-flight.
+struct BlockingProvider {
+    entered: Arc<AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Provider for BlockingProvider {
+    async fn complete(&self, _req: &ProviderRequest) -> anyhow::Result<ProviderOutcome> {
+        Ok(ProviderOutcome::Text("ok".into()))
+    }
+
+    async fn complete_stream(
+        &self,
+        _req: &ProviderRequest,
+    ) -> anyhow::Result<BoxStream<'static, anyhow::Result<ProviderEvent>>> {
+        self.entered.store(true, Ordering::SeqCst);
+        self.release.notified().await;
+        Ok(Box::pin(stream::iter(vec![
+            Ok(ProviderEvent::TextDelta("ok".into())),
+            Ok(ProviderEvent::Done),
+        ])))
+    }
+
+    fn name(&self) -> &str {
+        "blocking"
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_run_keeps_node_cancelled() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(BlockingProvider {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let tools = Arc::new(ToolRegistry::new());
+    let dir = temp_dir();
+    let coord = Coordinator::new(
+        provider,
+        tools,
+        Arc::new(ToolCallbackRegistry::new()),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        4,
+        2,
+        dir.clone(),
+    );
+    let graph_id = coord
+        .submit("s1".into(), vec![Task::new("a", "A", vec![], 0)])
+        .await
+        .unwrap();
+    tokio::spawn({
+        let c = coord.clone();
+        async move {
+            let _ = c.run_loop().await;
+        }
+    });
+    while !entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, nodes) = coord.snapshot(&graph_id).await.unwrap();
+    assert_eq!(nodes[0].state, NodeState::Running, "node must be running");
+    assert_ne!(status, GraphStatus::Cancelled);
+
+    coord.cancel(&graph_id).await.unwrap();
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (status, nodes) = coord.snapshot(&graph_id).await.unwrap();
+    assert_eq!(
+        nodes[0].state,
+        NodeState::Cancelled,
+        "cancelled node must not be overwritten to Done: {nodes:?}"
+    );
+    assert_eq!(status, GraphStatus::Cancelled);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]

@@ -53,9 +53,11 @@ pub struct CoordInner {
     dir: PathBuf,
     memory: Arc<MemoryStore>,
     embedder: Arc<dyn EmbeddingBackend>,
-    /// Active soft-interrupt channels keyed `"{graph_id}:{task_id}"`. Inserted
-    /// when a node starts running, removed when it completes. `SendMessage`
-    /// pushes into the matching channel.
+    /// Active soft-interrupt channels keyed `"{session_id}:{graph_id}:{task_id}"`.
+    /// Inserted when a node starts running, removed when it completes.
+    /// `SendMessage` pushes into the matching channel. The session id is part
+    /// of the key so two graphs whose task ids collide can never route a
+    /// message to an arbitrary worker.
     interrupts: RwLock<HashMap<String, tokio::sync::mpsc::Sender<String>>>,
     /// memory_ids surfaced per `run_node` call. Test-support capture (the
     /// coordinator cannot attribute events to a conn id, so the integration
@@ -189,19 +191,27 @@ impl Coordinator {
     }
 
     /// Push a soft-interrupt message to an active worker's agent loop. For v1
-    /// `worker_id` is the task id; channels are keyed `"{graph_id}:{task_id}"`
-    /// and `SendMessage` carries no graph id, so the matching channel is found
-    /// by key suffix. Errors if no worker with that id is currently running.
-    pub async fn send_message(&self, worker_id: &str, text: String) -> Result<()> {
+    /// `worker_id` is the task id; channels are keyed
+    /// `"{session_id}:{graph_id}:{task_id}"`, so the matching channel is found
+    /// by session prefix + worker suffix. Errors if no worker with that id is
+    /// currently running in that session.
+    pub async fn send_message(
+        &self,
+        session_id: &str,
+        worker_id: &str,
+        text: String,
+    ) -> Result<()> {
         let tx = {
             let interrupts = self.inner.interrupts.read().await;
+            let prefix = format!("{session_id}:");
             let suffix = format!(":{worker_id}");
             interrupts
                 .iter()
-                .find(|(k, _)| k.ends_with(&suffix))
+                .find(|(k, _)| k.starts_with(&prefix) && k.ends_with(&suffix))
                 .map(|(_, tx)| tx.clone())
         };
-        let tx = tx.ok_or_else(|| anyhow!("no active worker {worker_id}"))?;
+        let tx =
+            tx.ok_or_else(|| anyhow!("no active worker {worker_id} in session {session_id}"))?;
         tx.try_send(text)
             .map_err(|e| anyhow!("worker {worker_id} interrupt queue full: {e}"))?;
         Ok(())
@@ -443,11 +453,18 @@ impl Coordinator {
             prompt
         };
 
+        // Best-effort memory retrieval. Never `?` out of run_node before the
+        // cleanup below: an embedding failure here would otherwise leave the
+        // node stuck Running forever, leak its in_flight slot, and wedge the
+        // graph. `MemoryStore::query` already falls back to keyword/tag-only
+        // matching when embedding fails; this guard is belt-and-braces for any
+        // other query error.
         let hits = self
             .inner
             .memory
             .query(&*self.inner.embedder, &session_id, &task_prompt, 5)
-            .await?;
+            .await
+            .unwrap_or_default();
         let memory_ids: Vec<String> = hits.iter().map(|e| e.id.clone()).collect();
         if !memory_ids.is_empty() {
             self.inner
@@ -483,7 +500,7 @@ impl Coordinator {
         };
 
         let (interrupt_tx, interrupt_rx) = tokio::sync::mpsc::channel::<String>(16);
-        let interrupt_key = format!("{graph_id}:{task_id}");
+        let interrupt_key = format!("{session_id}:{graph_id}:{task_id}");
         self.inner
             .interrupts
             .write()
@@ -547,34 +564,42 @@ impl Coordinator {
             if let Some(g) = graphs.get_mut(&graph_id) {
                 let max_retries = g.task(&task_id).map(|t| t.max_retries).unwrap_or(0);
                 if let Some(node) = g.node_mut(&task_id) {
-                    match result {
-                        Ok(report) => {
-                            node.state = NodeState::Done;
-                            node.report = Some(report);
-                            node_deltas.push(NodeDelta {
-                                task_id: task_id.clone(),
-                                from: NodeState::Running,
-                                to: NodeState::Done,
-                            });
-                        }
-                        Err(e) => {
-                            if node.retries < max_retries {
-                                node.retries += 1;
-                                node.state = NodeState::Queued;
+                    // A `cancel()` that raced this run already marked the node
+                    // Cancelled. It wins: never overwrite it to Done/Failed or
+                    // re-run it — that would emit a false Running->Done delta
+                    // and resurrect a cancelled node.
+                    if node.state == NodeState::Cancelled {
+                        node_deltas.clear();
+                    } else {
+                        match result {
+                            Ok(report) => {
+                                node.state = NodeState::Done;
+                                node.report = Some(report);
                                 node_deltas.push(NodeDelta {
                                     task_id: task_id.clone(),
                                     from: NodeState::Running,
-                                    to: NodeState::Queued,
+                                    to: NodeState::Done,
                                 });
-                            } else {
-                                node.state = NodeState::Failed;
-                                node.failure_reason = Some(e.to_string());
-                                became_failed = true;
-                                node_deltas.push(NodeDelta {
-                                    task_id: task_id.clone(),
-                                    from: NodeState::Running,
-                                    to: NodeState::Failed,
-                                });
+                            }
+                            Err(e) => {
+                                if node.retries < max_retries {
+                                    node.retries += 1;
+                                    node.state = NodeState::Queued;
+                                    node_deltas.push(NodeDelta {
+                                        task_id: task_id.clone(),
+                                        from: NodeState::Running,
+                                        to: NodeState::Queued,
+                                    });
+                                } else {
+                                    node.state = NodeState::Failed;
+                                    node.failure_reason = Some(e.to_string());
+                                    became_failed = true;
+                                    node_deltas.push(NodeDelta {
+                                        task_id: task_id.clone(),
+                                        from: NodeState::Running,
+                                        to: NodeState::Failed,
+                                    });
+                                }
                             }
                         }
                     }
@@ -812,6 +837,35 @@ mod tests {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(g).unwrap()).unwrap();
         std::fs::rename(tmp, path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_message_routes_by_session_then_worker() {
+        let dir = std::env::temp_dir().join(format!("agentd-coord-sendmsg-{}", std::process::id()));
+        let coord = Coordinator::new(
+            Arc::new(MockProvider::new(vec![], ProviderOutcome::Text("x".into()))),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ToolCallbackRegistry::new()),
+            Arc::new(RwLock::new(HashMap::new())),
+            4,
+            2,
+            dir.clone(),
+        );
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<String>(16);
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel::<String>(16);
+        {
+            let mut interrupts = coord.inner.interrupts.write().await;
+            // Same worker id in two different sessions: the old key scheme
+            // "{graph_id}:{task_id}" could not distinguish them and both sends
+            // hit the same arbitrary worker. Keys are now session-scoped.
+            interrupts.insert("sA:g1:w1".into(), tx_a);
+            interrupts.insert("sB:g1:w1".into(), tx_b);
+        }
+        coord.send_message("sA", "w1", "to-a".into()).await.unwrap();
+        coord.send_message("sB", "w1", "to-b".into()).await.unwrap();
+        assert_eq!(rx_a.try_recv(), Ok("to-a".into()));
+        assert_eq!(rx_b.try_recv(), Ok("to-b".into()));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
