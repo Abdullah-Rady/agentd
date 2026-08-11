@@ -1,5 +1,6 @@
 use anyhow::Result;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
@@ -26,8 +27,22 @@ pub fn port_file_path(dir: &Path) -> PathBuf {
     dir.join("port")
 }
 
+/// Exclusive single-instance lock.
+///
+/// Deliberately NEVER unlinks the lock file (no `Drop` removing the path).
+/// Rationale: if a holder dropped and unlinked the file, a new contender could
+/// open a *fresh* inode and lock it while the old holder's fd still holds the
+/// lock on the orphaned inode — two processes both believing they are the only
+/// instance. By keeping the path stable, every contender locks the same inode
+/// for the file's whole lifetime, so mutual exclusion is airtight.
+///
+/// The file is therefore a permanent marker containing the last holder's
+/// `pid started_at` (informational only — stale can only be proven by
+/// attempting the lock yourself). Cleanup tooling should lock-then-remove, not
+/// blind-unlink (see `experiments/lockfile-race`).
 pub struct LockGuard {
-    path: PathBuf,
+    // Keep the handle alive so the OS maintains the lock; the lock is released
+    // when the fd closes on drop of this struct.
     _file: File,
 }
 
@@ -36,16 +51,27 @@ impl LockGuard {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(false)
+            .truncate(false) // never clobber a live holder's marker before locking
             .open(path)?;
         match file.try_lock() {
-            Ok(_) => Ok(Self {
-                path: path.to_path_buf(),
-                _file: file,
-            }),
+            Ok(_) => {
+                // Write pid + start time. The marker is informational: readers
+                // cannot distinguish a live lock from a stale one without trying
+                // to acquire it themselves.
+                let stamp = format!(
+                    "{} {}",
+                    std::process::id(),
+                    chrono::Utc::now().to_rfc3339()
+                );
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.set_len(0);
+                let _ = file.write_all(stamp.as_bytes());
+                let _ = file.flush();
+                Ok(Self { _file: file })
+            }
             Err(_) => anyhow::bail!(
                 "another agentd is already running (lock held on {})",
                 path.display()
@@ -56,6 +82,7 @@ impl LockGuard {
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // No unlink. See the struct-level comment for why.
+        // The OS releases the lock when `_file` closes.
     }
 }
