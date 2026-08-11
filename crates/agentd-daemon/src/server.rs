@@ -55,6 +55,12 @@ impl Daemon {
             .expect("listener reports its local endpoint")
     }
 
+    /// A handle that stops the accept loop when notified, so a signal handler
+    /// or supervisor can ask the daemon to stop gracefully.
+    pub fn shutdown_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.shutdown)
+    }
+
     pub async fn run(mut self) -> Result<()> {
         let shutdown = Arc::clone(&self.shutdown);
         loop {

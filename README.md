@@ -33,12 +33,18 @@ AGENTD_ENDPOINT=tcp://127.0.0.1:0 cargo run       # force TCP (any platform)
 The daemon logs `agentd listening on <endpoint>` when `RUST_LOG=info` (or
 `AGENTD_VERBOSE`) is set.
 
+There is no in-place reload — the model is stop-and-restart. Stop the daemon
+gracefully by sending a `Shutdown` request (the server replies `ShutdownAck`
+and exits its accept loop), by Ctrl-C, or on Unix by SIGTERM/SIGINT. The
+daemon does not unlink its socket on shutdown (matching the lock file's
+never-unlink-while-held rule); a stale socket file from a crash or graceful
+stop is removed by the NEXT start, under the single-instance lock, before
+binding. Windows pipes leave no filesystem artifact either way. Persisted
+sessions/graphs/memory resume automatically on restart.
+
 Without a `config.toml`, the daemon still starts, but provider calls fail
 fast (no `api_key`). To actually run agents, drop a `config.toml` into the
 data dir first — see below.
-
-Stop the daemon by sending a `Shutdown` request (the server replies
-`ShutdownAck` and exits its accept loop) or Ctrl-C.
 
 ## Configuration
 

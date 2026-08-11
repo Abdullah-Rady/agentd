@@ -52,7 +52,51 @@ async fn run(data_dir: Option<&std::path::Path>, endpoint: Option<&str>) -> anyh
         "info",
         &format!("agentd listening on {bound}, data dir {}", dir.display()),
     );
-    let result = daemon.run().await;
+
+    // Run until stopped via the `Shutdown` request, SIGTERM/SIGINT, or Ctrl-C.
+    // On a signal we notify the daemon first so the accept loop winds down
+    // cleanly, then wait for `run()` to return.
+    let stop = daemon.shutdown_handle();
+    let mut run = Box::pin(daemon.run());
+    let result = tokio::select! {
+        result = &mut run => result,
+        _ = shutdown_signal() => {
+            agentd_daemon::server::log("info", "signal received, stopping accept loop");
+            stop.notify_one();
+            run.await
+        }
+    };
+
+    // Deliberately do NOT unlink the socket file here. The socket is not the
+    // exclusivity identity — the flock on the lock file is — but unlinking a
+    // rendezvous path we still hold the lock on is the same class of footgun
+    // `paths.rs::LockGuard` guards against (never unlink while holding the
+    // lock). Leaving the stale file behind is safe: the NEXT start unlinks it
+    // under the freshly-acquired lock, before bind. Windows pipes leave no
+    // artifact either way.
+
     agentd_daemon::server::log("info", "agentd stopped");
     result
+}
+
+/// Resolve when the process should stop: SIGTERM/SIGINT on Unix, Ctrl-C
+/// everywhere else.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .expect("install SIGINT handler");
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
