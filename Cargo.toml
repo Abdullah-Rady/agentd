@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agentd-core",
+    "crates/agentd-protocol",
+    "crates/agentd-daemon",
+    "crates/agentd-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["net", "sync", "time", "process", "fs", "io-util", "io-std", "macros", "rt-multi-thread"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+async-trait = "0.1"
+futures = "0.3"
+clap = { version = "4", features = ["derive"] }
+
+[package]
+name = "agentd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agentd-daemon = { path = "crates/agentd-daemon" }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "agentd-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agentd-core = { path = "../agentd-core" }
+agentd-protocol = { path = "../agentd-protocol" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+agentd-daemon = { path = "../agentd-daemon" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
