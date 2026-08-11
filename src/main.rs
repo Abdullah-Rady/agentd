@@ -26,6 +26,11 @@ async fn run(data_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
         agentd_daemon::paths::port_file_path(&dir),
         addr.port().to_string(),
     )?;
-    eprintln!("agentd listening on {addr}, data dir {}", dir.display());
-    daemon.run().await
+    agentd_daemon::server::log(
+        "info",
+        &format!("agentd listening on {addr}, data dir {}", dir.display()),
+    );
+    let result = daemon.run().await;
+    agentd_daemon::server::log("info", "agentd stopped");
+    result
 }

@@ -14,7 +14,21 @@ use tokio::sync::mpsc;
 pub struct Daemon {
     listener: TcpListener,
     state: Arc<DaemonState>,
+    shutdown: Arc<tokio::sync::Notify>,
     next_conn: AtomicU64,
+}
+
+/// Level-gated diagnostic logging. `[level] msg` lines go to stderr only when
+/// `RUST_LOG` contains the level (e.g. `RUST_LOG=info`) or `AGENTD_VERBOSE` is
+/// set. No logging crate — just an env-guarded `eprintln!`.
+pub fn log(level: &str, msg: &str) {
+    if std::env::var("RUST_LOG")
+        .map(|l| l.contains(level))
+        .unwrap_or(false)
+        || std::env::var("AGENTD_VERBOSE").is_ok()
+    {
+        eprintln!("[{level}] {msg}");
+    }
 }
 
 impl Daemon {
@@ -29,6 +43,7 @@ impl Daemon {
         Ok(Self {
             listener,
             state,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
             next_conn: AtomicU64::new(1),
         })
     }
@@ -38,20 +53,42 @@ impl Daemon {
     }
 
     pub async fn run(self) -> Result<()> {
+        let shutdown = Arc::clone(&self.shutdown);
         loop {
-            let (stream, _) = self.listener.accept().await?;
-            let state = Arc::clone(&self.state);
-            let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
-                if let Err(e) = handle_conn(stream, state, conn_id).await {
-                    eprintln!("conn error: {e}");
+            tokio::select! {
+                accepted = self.listener.accept() => {
+                    let (stream, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            log("error", &format!("accept failed: {e}"));
+                            return Err(e.into());
+                        }
+                    };
+                    let state = Arc::clone(&self.state);
+                    let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+                    let shutdown = Arc::clone(&shutdown);
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_conn(stream, state, conn_id, shutdown).await {
+                            log("error", &format!("conn error: {e}"));
+                        }
+                    });
                 }
-            });
+                _ = shutdown.notified() => {
+                    log("info", "shutdown requested, stopping accept loop");
+                    break;
+                }
+            }
         }
+        Ok(())
     }
 }
 
-async fn handle_conn(stream: TcpStream, state: Arc<DaemonState>, conn_id: u64) -> Result<()> {
+async fn handle_conn(
+    stream: TcpStream,
+    state: Arc<DaemonState>,
+    conn_id: u64,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     let (event_tx, mut event_rx) = mpsc::channel::<Event>(64);
@@ -86,10 +123,18 @@ async fn handle_conn(stream: TcpStream, state: Arc<DaemonState>, conn_id: u64) -
                             }
                         }
                     };
+                    let shutdown_requested = matches!(request.kind, RequestKind::Shutdown);
                     let reply = handle_request(request, &state, conn_id).await;
                     match encode_reply(&reply) {
                         Ok(encoded) => match writer.write_all(encoded.as_bytes()).await {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                if shutdown_requested {
+                                    // Ack the socket first, then wake the accept
+                                    // loop so it stops accepting new connections.
+                                    log("info", "shutdown acknowledged, notifying accept loop");
+                                    shutdown.notify_one();
+                                }
+                            }
                             Err(e) => break Err(e.into()),
                         },
                         Err(e) => break Err(e.into()),
@@ -263,6 +308,10 @@ async fn handle_request(req: Request, state: &Arc<DaemonState>, conn_id: u64) ->
                 },
             }
         }
+        RequestKind::Shutdown => Reply {
+            id: req.id,
+            kind: ReplyKind::ShutdownAck,
+        },
         _ => err(
             req.id,
             agentd_protocol::ErrorCode::Unsupported,
