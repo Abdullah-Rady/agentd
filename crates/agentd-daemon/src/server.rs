@@ -3,16 +3,15 @@ use crate::state::DaemonState;
 use agentd_protocol::{
     Event, Reply, ReplyKind, Request, RequestKind, decode_request, encode_event, encode_reply,
 };
+use agentd_transport::{Endpoint, Listener, Stream};
 use anyhow::Result;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 pub struct Daemon {
-    listener: TcpListener,
+    listener: Listener,
     state: Arc<DaemonState>,
     shutdown: Arc<tokio::sync::Notify>,
     next_conn: AtomicU64,
@@ -32,14 +31,14 @@ pub fn log(level: &str, msg: &str) {
 }
 
 impl Daemon {
-    pub async fn bind(addr: &str, cfg: Arc<Config>, dir: std::path::PathBuf) -> Result<Self> {
-        Self::bind_state(addr, DaemonState::shared(cfg, dir).await).await
+    pub async fn bind(endpoint: &Endpoint, cfg: Arc<Config>, dir: std::path::PathBuf) -> Result<Self> {
+        Self::bind_state(endpoint, DaemonState::shared(cfg, dir).await).await
     }
 
     /// Bind over a pre-built state. Tests inject a mock provider via
     /// `DaemonState::shared_with` and pass the state here.
-    pub async fn bind_state(addr: &str, state: Arc<DaemonState>) -> Result<Self> {
-        let listener = TcpListener::bind(addr).await?;
+    pub async fn bind_state(endpoint: &Endpoint, state: Arc<DaemonState>) -> Result<Self> {
+        let listener = Listener::bind(endpoint).await?;
         Ok(Self {
             listener,
             state,
@@ -48,17 +47,21 @@ impl Daemon {
         })
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.listener.local_addr().unwrap()
+    /// The actual bound endpoint. For TCP this carries the OS-assigned port
+    /// (bound with port 0); for UDS/pipes it is the bind path.
+    pub fn local_endpoint(&self) -> Endpoint {
+        self.listener
+            .local_endpoint()
+            .expect("listener reports its local endpoint")
     }
 
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(mut self) -> Result<()> {
         let shutdown = Arc::clone(&self.shutdown);
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => {
-                    let (stream, _) = match accepted {
-                        Ok(pair) => pair,
+                    let stream = match accepted {
+                        Ok(stream) => stream,
                         Err(e) => {
                             log("error", &format!("accept failed: {e}"));
                             return Err(e.into());
@@ -84,7 +87,7 @@ impl Daemon {
 }
 
 async fn handle_conn(
-    stream: TcpStream,
+    stream: Stream,
     state: Arc<DaemonState>,
     conn_id: u64,
     shutdown: Arc<tokio::sync::Notify>,

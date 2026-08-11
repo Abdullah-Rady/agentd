@@ -24,6 +24,7 @@ use agentd_daemon::embedding::MockEmbedding;
 use agentd_daemon::provider::{MockProvider, ProviderOutcome};
 use agentd_daemon::server::Daemon;
 use agentd_daemon::state::DaemonState;
+use agentd_daemon::transport::Endpoint;
 use agentd_protocol::{Event, ReplyKind, RequestKind};
 
 /// The provider the DAG nodes will use. A real deployment replaces this with
@@ -66,17 +67,17 @@ fn main() {
         mock_provider(),
         Arc::new(MockEmbedding::new(384)),
     )));
-    let daemon = rt.block_on(Daemon::bind_state("127.0.0.1:0", state)).unwrap();
-    let addr = daemon.local_addr();
+    let daemon = rt.block_on(Daemon::bind_state(&Endpoint::tcp_ephemeral(), state)).unwrap();
+    let endpoint = daemon.local_endpoint();
     std::thread::spawn(move || {
         let _ = rt.block_on(daemon.run());
     });
 
-    let mut client = AgentdClient::connect(&addr.to_string()).expect("connect");
+    let mut client = AgentdClient::connect(&endpoint).expect("connect");
 
     // --- 1. ping ---
     assert!(matches!(client.request(RequestKind::Ping).unwrap(), ReplyKind::Pong));
-    println!("1. connected + pinged daemon at {addr}");
+    println!("1. connected + pinged daemon at {endpoint}");
 
     // --- 2. session ---
     let session_id = match client

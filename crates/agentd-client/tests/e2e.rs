@@ -8,6 +8,7 @@ use agentd_daemon::embedding::MockEmbedding;
 use agentd_daemon::provider::{MockProvider, ProviderOutcome};
 use agentd_daemon::server::Daemon;
 use agentd_daemon::state::DaemonState;
+use agentd_daemon::transport::Endpoint;
 use agentd_protocol::{Event, ReplyKind, RequestKind};
 
 fn temp_dir() -> std::path::PathBuf {
@@ -47,14 +48,14 @@ fn full_dag_with_app_tool_and_events() {
         embedder,
     ));
     let daemon = rt
-        .block_on(Daemon::bind_state("127.0.0.1:0", state))
+        .block_on(Daemon::bind_state(&Endpoint::tcp_ephemeral(), state))
         .unwrap();
-    let addr = daemon.local_addr();
+    let endpoint = daemon.local_endpoint();
     std::thread::spawn(move || {
         let _ = rt.block_on(daemon.run());
     });
 
-    let mut client = AgentdClient::connect(&addr.to_string()).unwrap();
+    let mut client = AgentdClient::connect(&endpoint).unwrap();
     client
         .request(RequestKind::CreateSession {
             name: "app".into(),

@@ -3,28 +3,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-pub fn data_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("AGENTD_DATA_DIR") {
-        return PathBuf::from(d);
-    }
-    dirs_home().join(".agentd")
-}
-
-fn dirs_home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
+pub use agentd_transport::discovery::{data_dir, default_endpoint, endpoint_file_path};
 
 pub fn lock_path(dir: &Path) -> PathBuf {
     dir.join("agentd.lock")
 }
 pub fn config_path(dir: &Path) -> PathBuf {
     dir.join("config.toml")
-}
-pub fn port_file_path(dir: &Path) -> PathBuf {
-    dir.join("port")
 }
 
 /// Exclusive single-instance lock.

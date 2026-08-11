@@ -1,12 +1,12 @@
 use agentd_daemon::server::Daemon;
 use agentd_daemon::session::SessionManager;
+use agentd_daemon::transport::{Endpoint, Stream};
 use agentd_protocol::{Reply, ReplyKind, Request, RequestKind, decode_reply, encode_request};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
 async fn send(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: &mut tokio::io::WriteHalf<Stream>,
+    r: &mut BufReader<tokio::io::ReadHalf<Stream>>,
     req: Request,
 ) -> Reply {
     let line = encode_request(&req).unwrap();
@@ -21,11 +21,13 @@ async fn session_create_list_open_roundtrip() {
     let dir = std::env::temp_dir().join(format!("agentd-session-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = std::sync::Arc::new(agentd_daemon::config::Config::default());
-    let daemon = Daemon::bind("127.0.0.1:0", cfg, dir.clone()).await.unwrap();
-    let addr = daemon.local_addr();
+    let daemon = Daemon::bind(&Endpoint::tcp_ephemeral(), cfg, dir.clone())
+        .await
+        .unwrap();
+    let endpoint = daemon.local_endpoint();
     tokio::spawn(async move { daemon.run().await });
 
-    let s = TcpStream::connect(addr).await.unwrap();
+    let s = Stream::connect(&endpoint).await.unwrap();
     let (reader, mut writer) = s.into_split();
     let mut r = BufReader::new(reader);
 
@@ -93,11 +95,13 @@ async fn session_persistence_reloads_from_disk() {
         std::env::temp_dir().join(format!("agentd-session-reload-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = std::sync::Arc::new(agentd_daemon::config::Config::default());
-    let daemon = Daemon::bind("127.0.0.1:0", cfg, dir.clone()).await.unwrap();
-    let addr = daemon.local_addr();
+    let daemon = Daemon::bind(&Endpoint::tcp_ephemeral(), cfg, dir.clone())
+        .await
+        .unwrap();
+    let endpoint = daemon.local_endpoint();
     tokio::spawn(async move { daemon.run().await });
 
-    let s = TcpStream::connect(addr).await.unwrap();
+    let s = Stream::connect(&endpoint).await.unwrap();
     let (reader, mut writer) = s.into_split();
     let mut r = BufReader::new(reader);
 

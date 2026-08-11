@@ -1,6 +1,6 @@
+use agentd_transport::{ClientStream, Endpoint};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -11,16 +11,17 @@ use agentd_protocol::{
 use anyhow::{Result, anyhow};
 
 pub struct AgentdClient {
-    stream: Mutex<TcpStream>,
+    stream: Mutex<ClientStream>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Reply>>>>,
     events: Option<mpsc::Receiver<Event>>,
 }
 
 impl AgentdClient {
-    pub fn connect(addr: &str) -> Result<Self> {
-        let stream = TcpStream::connect(addr)?;
-        stream.set_nodelay(true)?;
+    /// Connect to a daemon at an explicit endpoint (TCP addr, UDS path, or
+    /// Windows pipe path).
+    pub fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let stream = ClientStream::connect(endpoint)?;
         let reader = stream.try_clone()?;
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Reply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -44,6 +45,15 @@ impl AgentdClient {
             pending,
             events: Some(event_rx),
         })
+    }
+
+    /// Connect to the platform-default daemon for the data dir, resolving the
+    /// endpoint from the discovery file written by `agentd` at startup. This is
+    /// the one-liner for apps that just want "talk to the local daemon".
+    pub fn connect_default() -> Result<Self> {
+        let dir = agentd_transport::data_dir();
+        let endpoint = agentd_transport::load_endpoint(&dir)?;
+        Self::connect(&endpoint)
     }
 
     pub fn request(&self, kind: RequestKind) -> Result<ReplyKind> {

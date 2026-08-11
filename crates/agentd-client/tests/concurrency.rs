@@ -8,6 +8,7 @@ use agentd_daemon::embedding::MockEmbedding;
 use agentd_daemon::provider::{MockProvider, ProviderOutcome};
 use agentd_daemon::server::Daemon;
 use agentd_daemon::state::DaemonState;
+use agentd_daemon::transport::Endpoint;
 use agentd_protocol::{ReplyKind, RequestKind};
 
 #[test]
@@ -32,16 +33,16 @@ fn three_sessions_run_graphs_parallel_without_starvation() {
         Arc::new(MockEmbedding::new(384)),
     ));
     let daemon = rt
-        .block_on(Daemon::bind_state("127.0.0.1:0", state))
+        .block_on(Daemon::bind_state(&Endpoint::tcp_ephemeral(), state))
         .unwrap();
-    let addr = daemon.local_addr();
+    let endpoint = daemon.local_endpoint();
     rt.spawn(async move {
         let _ = daemon.run().await;
     });
 
     let mut clients = Vec::new();
     for i in 0..3 {
-        let c = AgentdClient::connect(&addr.to_string()).unwrap();
+        let c = AgentdClient::connect(&endpoint).unwrap();
         let sid = format!("s{i}");
         c.request(RequestKind::CreateSession {
             name: format!("app{i}"),

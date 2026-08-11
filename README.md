@@ -2,7 +2,8 @@
 
 A single-user local daemon that runs multi-agent task DAGs with persistent,
 hybrid memory. Apps are thin clients speaking newline-delimited JSON
-(NDJSON) over a localhost TCP socket.
+(NDJSON) over a local IPC socket — Unix domain socket on Unix, Windows named
+pipe on Windows, or TCP when forced.
 
 - One daemon owns all state: sessions, task graphs, memory, worker pool.
 - A coordinator schedules DAG nodes onto a shared worker pool with
@@ -18,9 +19,19 @@ hybrid memory. Apps are thin clients speaking newline-delimited JSON
 cargo run
 ```
 
-The daemon writes its port to `~/.agentd/port` (override the data dir with
-`--data-dir` or `AGENTD_DATA_DIR`) and logs `agentd listening on
-127.0.0.1:PORT` when `RUST_LOG=info` (or `AGENTD_VERBOSE`) is set.
+The daemon binds its platform default endpoint — a Unix socket
+(`<data-dir>/agentd.sock`) on Unix, a named pipe on Windows — and writes it to
+`<data-dir>/endpoint` so clients can discover it. Override the data dir with
+`--data-dir` or `AGENTD_DATA_DIR`, or force a specific transport with
+`--endpoint` / `AGENTD_ENDPOINT`:
+
+```bash
+cargo run -- --endpoint unix:///tmp/agentd.sock   # force UDS
+AGENTD_ENDPOINT=tcp://127.0.0.1:0 cargo run       # force TCP (any platform)
+```
+
+The daemon logs `agentd listening on <endpoint>` when `RUST_LOG=info` (or
+`AGENTD_VERBOSE`) is set.
 
 Without a `config.toml`, the daemon still starts, but provider calls fail
 fast (no `api_key`). To actually run agents, drop a `config.toml` into the
@@ -53,10 +64,12 @@ Everything is optional except a working `provider.api_key` for real runs.
 
 ## Protocol
 
-Transport is a localhost TCP socket. Frames are one JSON object per line,
-always carrying `"v": 1` and a numeric `id` that correlates request and
-reply. Requests that don't match a known `kind` decode as `Unknown` and get
-an `Unsupported` error — never a parse error.
+Transport is a local IPC socket — Unix domain socket on Unix, Windows named
+pipe on Windows, or TCP when forced via `--endpoint`/`AGENTD_ENDPOINT`. All
+backends carry the same frames: one JSON object per line, always carrying
+`"v": 1` and a numeric `id` that correlates request and reply. Requests that
+don't match a known `kind` decode as `Unknown` and get an `Unsupported`
+error — never a parse error.
 
 ### Requests -> replies
 
@@ -100,8 +113,7 @@ use agentd_core::Task;
 use agentd_protocol::{Event, ReplyKind, RequestKind};
 
 fn main() -> anyhow::Result<()> {
-    let port = std::fs::read_to_string("~/.agentd/port")?; // see data_dir()
-    let mut client = AgentdClient::connect(&format!("127.0.0.1:{port}"))?;
+    let mut client = AgentdClient::connect_default()?; // resolves <data-dir>/endpoint
 
     client.request(RequestKind::Ping)?; // -> Pong
 
@@ -147,27 +159,29 @@ See `crates/agentd-client/tests/e2e.rs` for a complete round-trip.
 ## Architecture
 
 ```
-+------------+   NDJSON/TCP   +-------------------------------------------+
-|   App      |  -------------> |  agentd daemon                            |
-| (client)   |  <----------   |                                           |
-+------------+                 |  server.rs        accept loop, conns      |
-                              |  state.rs          shared DaemonState      |
-                              |  coordinator.rs    DAG scheduler + quotas  |
-                              |  worker pool       agent turn loops        |
-                              |    agent.rs        provider <-> tools      |
-                              |    provider.rs     LLM + streaming         |
-                              |    tool_callbacks callback routing        |
-                              |    memory.rs       facts + vector recall   |
-                              |    embedding.rs    pluggable embedder      |
-                              |    persistence.rs  atomic disk writes      |
-                              +-------------------------------------------+
-                                           |
-                                   ~/.agentd/  (lock, port, sessions.json,
-                                               graphs/, memory/, config.toml)
++------------+   NDJSON (UDS / pipe / TCP)  +-------------------------------------------+
+|   App      |  --------------------------> |  agentd daemon                            |
+| (client)   |  <-------------------------- |                                           |
++------------+                               |  server.rs        accept loop, conns      |
+                                            |  state.rs          shared DaemonState      |
+                                            |  coordinator.rs    DAG scheduler + quotas  |
+                                            |  worker pool       agent turn loops        |
+                                            |    agent.rs        provider <-> tools      |
+                                            |    provider.rs     LLM + streaming         |
+                                            |    tool_callbacks callback routing        |
+                                            |    memory.rs       facts + vector recall   |
+                                            |    embedding.rs    pluggable embedder      |
+                                            |    persistence.rs  atomic disk writes      |
+                                            +-------------------------------------------+
+                                                        |
+                                                ~/.agentd/  (lock, endpoint, sessions.json,
+                                                            graphs/, memory/, config.toml)
 ```
 
 - `agentd-core` — data contracts (DTOs only, no I/O).
 - `agentd-protocol` — request/reply/event codecs.
+- `agentd-transport` — `Endpoint`/`Listener`/`Stream`/`ClientStream` abstraction
+  over UDS, Windows named pipes, and TCP.
 - `agentd-daemon` — the server.
 - `agentd-client` — blocking client crate for apps.
 
