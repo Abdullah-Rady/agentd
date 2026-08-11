@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 agentd-core = { path = "../agentd-core" }
 agentd-protocol = { path = "../agentd-protocol" }
+agentd-transport = { path = "../agentd-transport" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

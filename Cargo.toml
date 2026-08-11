@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/agentd-core",
     "crates/agentd-protocol",
+    "crates/agentd-transport",
     "crates/agentd-daemon",
     "crates/agentd-client",
 ]
@@ -32,6 +33,7 @@ license.workspace = true
 
 [dependencies]
 agentd-daemon = { path = "crates/agentd-daemon" }
+agentd-transport = { path = "crates/agentd-transport" }
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true

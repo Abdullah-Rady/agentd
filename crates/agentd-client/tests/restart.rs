@@ -8,20 +8,21 @@ use agentd_daemon::embedding::MockEmbedding;
 use agentd_daemon::provider::{MockProvider, ProviderOutcome};
 use agentd_daemon::server::Daemon;
 use agentd_daemon::state::DaemonState;
+use agentd_daemon::transport::Endpoint;
 use agentd_protocol::{ReplyKind, RequestKind};
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("agentd-{tag}-{}", std::process::id()))
 }
 
-/// Boot a daemon on its own runtime, returning (runtime, addr). The runtime is
-/// returned so the caller can `shutdown_background()` it to simulate a crash:
-/// that aborts the accept loop and any in-flight node mid-run, leaving only
-/// what was persisted to `dir` behind.
+/// Boot a daemon on its own runtime, returning (runtime, endpoint). The runtime
+/// is returned so the caller can `shutdown_background()` it to simulate a
+/// crash: that aborts the accept loop and any in-flight node mid-run, leaving
+/// only what was persisted to `dir` behind.
 fn boot_daemon(
     dir: &std::path::Path,
     cfg: Arc<Config>,
-) -> (tokio::runtime::Runtime, std::net::SocketAddr) {
+) -> (tokio::runtime::Runtime, Endpoint) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let state = rt.block_on(DaemonState::shared_with(
         cfg,
@@ -33,13 +34,13 @@ fn boot_daemon(
         Arc::new(MockEmbedding::new(384)),
     ));
     let daemon = rt
-        .block_on(Daemon::bind_state("127.0.0.1:0", state))
+        .block_on(Daemon::bind_state(&Endpoint::tcp_ephemeral(), state))
         .unwrap();
-    let addr = daemon.local_addr();
+    let endpoint = daemon.local_endpoint();
     rt.spawn(async move {
         let _ = daemon.run().await;
     });
-    (rt, addr)
+    (rt, endpoint)
 }
 
 #[test]
@@ -49,8 +50,8 @@ fn memory_survives_and_graph_resumes_across_restart() {
     let cfg = Arc::new(Config::default());
 
     // ---- first daemon life: store memory, submit graph, then crash ----
-    let (rt1, addr1) = boot_daemon(&dir, Arc::clone(&cfg));
-    let c1 = AgentdClient::connect(&addr1.to_string()).unwrap();
+    let (rt1, endpoint1) = boot_daemon(&dir, Arc::clone(&cfg));
+    let c1 = AgentdClient::connect(&endpoint1).unwrap();
     c1.request(RequestKind::MemoryStore {
         session_id: "s1".into(),
         entry: MemoryEntry::new(
@@ -74,8 +75,8 @@ fn memory_survives_and_graph_resumes_across_restart() {
     rt1.shutdown_background();
 
     // ---- second daemon life: same data dir, memory + graph must be back ----
-    let (rt2, addr2) = boot_daemon(&dir, cfg);
-    let c2 = AgentdClient::connect(&addr2.to_string()).unwrap();
+    let (rt2, endpoint2) = boot_daemon(&dir, cfg);
+    let c2 = AgentdClient::connect(&endpoint2).unwrap();
 
     match c2
         .request(RequestKind::MemoryQuery {
