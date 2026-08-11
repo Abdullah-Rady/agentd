@@ -43,6 +43,7 @@ async fn send_message_is_injected_between_turns() {
                 "sys".into(),
                 "task".into(),
                 &mut |_call: &ToolCall| Box::pin(futures::future::ready(None)),
+                &mut |_delta: &str| {},
                 interrupt_rx,
             )
             .await

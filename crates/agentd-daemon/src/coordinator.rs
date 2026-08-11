@@ -490,12 +490,43 @@ impl Coordinator {
             .await
             .insert(interrupt_key.clone(), interrupt_tx);
 
+        // Route each provider round's text to the graph's owning connection as
+        // a `WorkerTurn`. Fire-and-forget through the event sink (which uses
+        // `try_send`, dropping on a full channel) so streaming can never stall
+        // the node. One event per provider round-trip, not per token.
+        let sink = Arc::clone(&self.inner.event_sink);
+        let delta_graph_id = graph_id.clone();
+        let delta_session_id = session_id.clone();
+        let delta_worker_id = task_id.clone();
+        let mut on_delta = move |text: &str| {
+            if text.is_empty() {
+                return;
+            }
+            let sink = Arc::clone(&sink);
+            let graph_id = delta_graph_id.clone();
+            let session_id = delta_session_id.clone();
+            let worker_id = delta_worker_id.clone();
+            let text = text.to_string();
+            tokio::spawn(async move {
+                sink.emit_graph(
+                    &graph_id,
+                    Event::WorkerTurn {
+                        session_id,
+                        worker_id,
+                        text_delta: text,
+                    },
+                )
+                .await;
+            });
+        };
+
         let result = agent
             .run_turn_interruptible(
                 session_id.clone(),
                 "You are a task worker.".into(),
                 prompt,
                 &mut resolver,
+                &mut on_delta,
                 interrupt_rx,
             )
             .await;

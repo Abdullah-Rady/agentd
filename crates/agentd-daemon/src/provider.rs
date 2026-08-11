@@ -1,6 +1,7 @@
 use agentd_core::{Message, MessageRole, ToolCall, ToolDef};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use futures::stream::{self, BoxStream};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -19,15 +20,43 @@ pub enum ProviderOutcome {
     Error(String),
 }
 
+/// One element of a streamed provider response.
+#[derive(Debug, Clone)]
+pub enum ProviderEvent {
+    TextDelta(String),
+    ToolCall(Vec<ToolCall>),
+    Done,
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn complete(&self, req: &ProviderRequest) -> Result<ProviderOutcome>;
+
+    /// Stream the provider's response as deltas. Default implementation wraps
+    /// a single `complete()` round-trip into one delta + `Done`, so existing
+    /// impls keep working without implementing streaming.
+    async fn complete_stream(
+        &self,
+        req: &ProviderRequest,
+    ) -> Result<BoxStream<'static, Result<ProviderEvent>>> {
+        let outcome = self.complete(req).await?;
+        let mut events = Vec::new();
+        match outcome {
+            ProviderOutcome::Text(t) => events.push(ProviderEvent::TextDelta(t)),
+            ProviderOutcome::ToolCall(calls) => events.push(ProviderEvent::ToolCall(calls)),
+            ProviderOutcome::Error(msg) => return Err(anyhow!("{msg}")),
+        }
+        events.push(ProviderEvent::Done);
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+
     fn name(&self) -> &str;
 }
 
 pub struct MockProvider {
     script: Mutex<VecDeque<ProviderOutcome>>,
     default: ProviderOutcome,
+    stream_script: Mutex<VecDeque<ProviderEvent>>,
     hook: Arc<dyn Fn(&ProviderRequest) + Send + Sync>,
 }
 
@@ -36,6 +65,7 @@ impl MockProvider {
         Self {
             script: Mutex::new(script.into()),
             default,
+            stream_script: Mutex::new(VecDeque::new()),
             hook: Arc::new(|_| {}),
         }
     }
@@ -49,7 +79,25 @@ impl MockProvider {
         Self {
             script: Mutex::new(script.into()),
             default,
+            stream_script: Mutex::new(VecDeque::new()),
             hook: Arc::new(hook),
+        }
+    }
+    /// Stream-aware mock. `complete_stream` replays `script` as deltas; once
+    /// exhausted it falls back to `complete()` with `default` as the steady
+    /// state. `complete` (non-stream) uses the same `default`, so mixed
+    /// callers still work.
+    pub fn with_stream(script: Vec<ProviderEvent>, default: ProviderEvent) -> Self {
+        let default = match default {
+            ProviderEvent::TextDelta(t) => ProviderOutcome::Text(t),
+            ProviderEvent::ToolCall(calls) => ProviderOutcome::ToolCall(calls),
+            ProviderEvent::Done => ProviderOutcome::Text(String::new()),
+        };
+        Self {
+            script: Mutex::new(VecDeque::new()),
+            default,
+            stream_script: Mutex::new(script.into()),
+            hook: Arc::new(|_| {}),
         }
     }
 }
@@ -64,6 +112,32 @@ impl Provider for MockProvider {
             other => Ok(other),
         }
     }
+
+    async fn complete_stream(
+        &self,
+        req: &ProviderRequest,
+    ) -> Result<BoxStream<'static, Result<ProviderEvent>>> {
+        (self.hook)(req);
+        {
+            let mut q = self.stream_script.lock().unwrap();
+            if !q.is_empty() {
+                let events: Vec<ProviderEvent> = q.drain(..).collect();
+                return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+            }
+        }
+        // No streaming script configured (or exhausted): fall back to the
+        // single-round behavior, preserving pre-streaming mock semantics.
+        let outcome = self.complete(req).await?;
+        let mut events = Vec::new();
+        match outcome {
+            ProviderOutcome::Text(t) => events.push(ProviderEvent::TextDelta(t)),
+            ProviderOutcome::ToolCall(calls) => events.push(ProviderEvent::ToolCall(calls)),
+            ProviderOutcome::Error(msg) => return Err(anyhow!("{msg}")),
+        }
+        events.push(ProviderEvent::Done);
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+
     fn name(&self) -> &str {
         "mock"
     }
@@ -88,17 +162,8 @@ impl OpenAiCompatibleProvider {
             call_counter: std::sync::atomic::AtomicU64::new(0),
         }
     }
-}
 
-#[async_trait]
-impl Provider for OpenAiCompatibleProvider {
-    async fn complete(&self, req: &ProviderRequest) -> Result<ProviderOutcome> {
-        if self.api_key.is_empty() {
-            anyhow::bail!(
-                "provider api_key is not configured (set [provider] api_key in config.toml)"
-            );
-        }
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+    fn build_body(&self, req: &ProviderRequest, stream: bool) -> serde_json::Value {
         let tools: Vec<serde_json::Value> = req.tools.iter().map(|t| serde_json::json!({
             "type": "function",
             "function": { "name": t.name, "description": t.description, "parameters": t.params_schema },
@@ -119,31 +184,160 @@ impl Provider for OpenAiCompatibleProvider {
             })
             .collect();
         let mut body = serde_json::json!({ "model": self.model, "messages": messages });
+        if stream {
+            body["stream"] = serde_json::json!(true);
+        }
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }
+        body
+    }
+
+    fn parse_choice(&self, choice: &serde_json::Value) -> ProviderOutcome {
+        if let Some(calls) = choice["tool_calls"].as_array()
+            && !calls.is_empty()
+        {
+            return ProviderOutcome::ToolCall(parse_tool_calls(choice, &self.call_counter));
+        }
+        let text = choice["content"].as_str().unwrap_or("").to_string();
+        ProviderOutcome::Text(text)
+    }
+
+    /// Parse a buffered SSE response body into provider events. Lines prefixed
+    /// `data: ` carry either `[DONE]` or a chunk whose `choices[0].delta`
+    /// holds `content` (string, may be null) and/or `tool_calls` fragments.
+    /// Tool-call arguments accumulate by `index` until the stream ends.
+    fn parse_sse(&self, text: &str) -> Vec<ProviderEvent> {
+        let mut events = Vec::new();
+        let mut arg_bufs: Vec<String> = Vec::new();
+        let mut name_bufs: Vec<String> = Vec::new();
+        let mut id_bufs: Vec<Option<u64>> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim_start();
+            if !line.starts_with("data:") {
+                continue;
+            }
+            let data = line[5..].trim_start();
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+                continue;
+            };
+            let Some(delta) = v["choices"][0]["delta"].as_object() else {
+                continue;
+            };
+            if let Some(content) = delta.get("content").and_then(serde_json::Value::as_str)
+                && !content.is_empty()
+            {
+                events.push(ProviderEvent::TextDelta(content.to_string()));
+            }
+            let Some(calls) = delta
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for call in calls {
+                let index = call["index"].as_u64().unwrap_or(0) as usize;
+                while arg_bufs.len() <= index {
+                    arg_bufs.push(String::new());
+                    name_bufs.push(String::new());
+                    id_bufs.push(None);
+                }
+                if let Some(id) = call["id"].as_str() {
+                    id_bufs[index] = id.parse::<u64>().ok();
+                }
+                if let Some(name) = call["function"]["name"].as_str() {
+                    name_bufs[index] = name.to_string();
+                }
+                if let Some(args) = call["function"]["arguments"].as_str() {
+                    arg_bufs[index].push_str(args);
+                }
+            }
+        }
+        let calls: Vec<ToolCall> = arg_bufs
+            .iter()
+            .enumerate()
+            .filter(|(_, args)| !args.is_empty())
+            .map(|(i, args)| ToolCall {
+                id: id_bufs[i].unwrap_or_else(|| {
+                    self.call_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                }),
+                name: name_bufs[i].clone(),
+                input: serde_json::from_str(args).unwrap_or_else(|_| serde_json::json!({})),
+            })
+            .collect();
+        if !calls.is_empty() {
+            events.push(ProviderEvent::ToolCall(calls));
+        }
+        events.push(ProviderEvent::Done);
+        events
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAiCompatibleProvider {
+    async fn complete(&self, req: &ProviderRequest) -> Result<ProviderOutcome> {
+        if self.api_key.is_empty() {
+            anyhow::bail!(
+                "provider api_key is not configured (set [provider] api_key in config.toml)"
+            );
+        }
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let resp = self
             .client
             .post(&url)
             .bearer_auth(&self.api_key)
-            .json(&body)
+            .json(&self.build_body(req, false))
             .send()
             .await?
             .error_for_status()?
             .json::<serde_json::Value>()
             .await?;
-        let choice = resp["choices"][0]["message"].clone();
-        if let Some(calls) = choice["tool_calls"].as_array()
-            && !calls.is_empty()
-        {
-            return Ok(ProviderOutcome::ToolCall(parse_tool_calls(
-                &choice,
-                &self.call_counter,
-            )));
-        }
-        let text = choice["content"].as_str().unwrap_or("").to_string();
-        Ok(ProviderOutcome::Text(text))
+        Ok(self.parse_choice(&resp["choices"][0]["message"]))
     }
+
+    /// POST with `"stream": true` and parse the buffered SSE response into
+    /// `TextDelta`/`ToolCall`/`Done` events. If the upstream ignores streaming
+    /// and returns a normal JSON body (no `data:` lines), fall back to parsing
+    /// it like `complete` — one delta + `Done`.
+    async fn complete_stream(
+        &self,
+        req: &ProviderRequest,
+    ) -> Result<BoxStream<'static, Result<ProviderEvent>>> {
+        if self.api_key.is_empty() {
+            anyhow::bail!(
+                "provider api_key is not configured (set [provider] api_key in config.toml)"
+            );
+        }
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&self.build_body(req, true))
+            .send()
+            .await?
+            .error_for_status()?;
+        let text = resp.text().await?;
+        let events = if text.contains("data:") {
+            self.parse_sse(&text)
+        } else {
+            // Non-stream response: reuse the single-round parsing.
+            let v: serde_json::Value = serde_json::from_str(&text)?;
+            let mut evs = vec![match self.parse_choice(&v["choices"][0]["message"]) {
+                ProviderOutcome::Text(t) => ProviderEvent::TextDelta(t),
+                ProviderOutcome::ToolCall(calls) => ProviderEvent::ToolCall(calls),
+                ProviderOutcome::Error(msg) => return Err(anyhow!("{msg}")),
+            }];
+            evs.push(ProviderEvent::Done);
+            evs
+        };
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+
     fn name(&self) -> &str {
         "openai-compatible"
     }
@@ -223,5 +417,51 @@ mod tests {
             &std::sync::atomic::AtomicU64::new(0),
         );
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn parse_sse_splits_content_deltas_and_accumulates_tool_calls() {
+        let p = OpenAiCompatibleProvider::new("http://x".into(), "k".into(), "m".into());
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n",
+            "data: [DONE]\n",
+        );
+        let events = p.parse_sse(sse);
+        match events.as_slice() {
+            [
+                ProviderEvent::TextDelta(a),
+                ProviderEvent::TextDelta(b),
+                ProviderEvent::ToolCall(calls),
+                ProviderEvent::Done,
+            ] => {
+                assert_eq!(a, "hel");
+                assert_eq!(b, "lo");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "bash");
+                assert_eq!(calls[0].input["cmd"], "ls");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_sse_fragmented_tool_call_arguments_concatenate() {
+        let p = OpenAiCompatibleProvider::new("http://x".into(), "k".into(), "m".into());
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"5\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ech\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"o hi\\\"}\"}}]}}]}\n",
+            "data: [DONE]\n",
+        );
+        let events = p.parse_sse(sse);
+        match events.as_slice() {
+            [ProviderEvent::ToolCall(calls), ProviderEvent::Done] => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, 5);
+                assert_eq!(calls[0].input["cmd"], "echo hi");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
     }
 }
