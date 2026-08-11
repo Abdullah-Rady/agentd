@@ -52,7 +52,10 @@ impl DaemonState {
                 .as_deref()
                 .unwrap_or(&cfg.provider_base_url)
                 .to_string(),
-            cfg.api_key.clone(),
+            cfg.embedding_api_key
+                .as_deref()
+                .unwrap_or(&cfg.api_key)
+                .to_string(),
             cfg.embedding_model
                 .clone()
                 .unwrap_or_else(|| "text-embedding-3-small".into()),

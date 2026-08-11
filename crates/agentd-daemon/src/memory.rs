@@ -58,10 +58,15 @@ impl MemoryStore {
 
     pub async fn store(&self, entry: MemoryEntry) -> Result<String> {
         let id = entry.id.clone();
+        // Embedding is best-effort on write: if the backend fails (no api_key,
+        // timeout, malformed reply) we still store the entry WITHOUT a vector.
+        // Recall then falls back to keyword/tag matching for that entry (see
+        // `query`), so memory never depends on the embedding service being up.
         if let Some(embedder) = self.embedder.read().await.clone() {
-            let vecs = embedder.embed(std::slice::from_ref(&entry.content)).await?;
-            if let Some(v) = vecs.first() {
-                self.vectors.write().await.insert(id.clone(), v.clone());
+            if let Ok(vecs) = embedder.embed(std::slice::from_ref(&entry.content)).await {
+                if let Some(v) = vecs.first() {
+                    self.vectors.write().await.insert(id.clone(), v.clone());
+                }
             }
         }
         self.entries.write().await.push(entry);

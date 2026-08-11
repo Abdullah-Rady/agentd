@@ -8,6 +8,11 @@ pub struct Config {
     pub model: String,
     pub embedding_base_url: Option<String>,
     pub embedding_model: Option<String>,
+    /// Optional separate key for the embedding backend. When unset, the
+    /// provider's `api_key` is reused — which only works if both endpoints
+    /// share credentials (e.g. the same OpenAI account). Set this when the
+    /// embedding provider is a different service.
+    pub embedding_api_key: Option<String>,
     pub max_concurrency: usize,
     pub per_session_quota: usize,
 }
@@ -20,6 +25,7 @@ impl Default for Config {
             model: "gpt-4o-mini".into(),
             embedding_base_url: None,
             embedding_model: None,
+            embedding_api_key: None,
             max_concurrency: 4,
             per_session_quota: 2,
         }
@@ -50,6 +56,9 @@ impl Config {
                 }
                 if let Some(v) = e.get("model").and_then(toml::Value::as_str) {
                     cfg.embedding_model = Some(v.into());
+                }
+                if let Some(v) = e.get("api_key").and_then(toml::Value::as_str) {
+                    cfg.embedding_api_key = Some(v.into());
                 }
             }
             if let Some(v) = parsed
